@@ -93,6 +93,29 @@ if (result.exitCode !== 0) {
   process.exit(result.exitCode);
 }
 
+const digests = tags.map((tag) => {
+  const manifest = JSON.parse(
+    commandOutput([
+      "docker",
+      "buildx",
+      "imagetools",
+      "inspect",
+      tag,
+      "--format",
+      "{{json .Manifest}}",
+    ]),
+  ) as { digest?: string };
+  const digest = manifest.digest;
+  if (!/^sha256:[0-9a-f]{64}$/.test(digest)) {
+    throw new Error(`无法核对 ${tag} 的镜像 digest: ${digest}`);
+  }
+  console.log(`${tag} -> ${digest}`);
+  return digest;
+});
+if (new Set(digests).size !== 1) {
+  throw new Error("镜像标签的远端 digest 不一致，发布未通过核对");
+}
+
 function commandOutput(command: string[]): string {
   const result = Bun.spawnSync(command, {
     cwd: projectRoot,

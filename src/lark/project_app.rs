@@ -3,11 +3,13 @@ use crate::config::Config;
 use crate::server::secret_store::ProjectFeishuCredentialCipher;
 use anyhow::{Context, anyhow};
 use chrono::{DateTime, Utc};
+use moka::future::Cache;
 use sqlx::{PgPool, Postgres, Row, Transaction};
-use std::{collections::HashMap, env, sync::Arc};
-use tokio::sync::RwLock;
+use std::{env, time::Duration};
 
 const DEFAULT_FEISHU_APP_ID_ENV: &str = "DEFAULT_FEISHU_APP_ID";
+const PROJECT_CLIENT_CACHE_CAPACITY: u64 = 32;
+const PROJECT_CLIENT_CACHE_IDLE: Duration = Duration::from_secs(30 * 60);
 
 #[derive(Debug, Clone)]
 pub struct FeishuAppMetadata {
@@ -60,7 +62,7 @@ pub struct ProjectFeishuAppStore {
     default_app: FeishuLoginApp,
     default_database_app_id: Option<i64>,
     base_url: String,
-    clients: Arc<RwLock<HashMap<i64, CachedProjectClient>>>,
+    clients: Cache<i64, CachedProjectClient>,
 }
 
 impl ProjectFeishuAppStore {
@@ -101,7 +103,10 @@ impl ProjectFeishuAppStore {
             default_app,
             default_database_app_id,
             base_url,
-            clients: Arc::new(RwLock::new(HashMap::new())),
+            clients: Cache::builder()
+                .max_capacity(PROJECT_CLIENT_CACHE_CAPACITY)
+                .time_to_idle(PROJECT_CLIENT_CACHE_IDLE)
+                .build(),
         })
     }
 
@@ -267,7 +272,7 @@ impl ProjectFeishuAppStore {
                 self.cipher.key_id()
             ));
         }
-        if let Some(cached) = self.clients.read().await.get(&feishu_app_id)
+        if let Some(cached) = self.clients.get(&feishu_app_id).await
             && cached.app_id == app_id
             && cached.updated_at == updated_at
         {
@@ -284,14 +289,16 @@ impl ProjectFeishuAppStore {
             lark_base_url: self.base_url.clone(),
         })
         .with_context(|| format!("创建飞书应用 {feishu_app_id} 的客户端失败"))?;
-        self.clients.write().await.insert(
-            feishu_app_id,
-            CachedProjectClient {
-                app_id,
-                updated_at,
-                client: client.clone(),
-            },
-        );
+        self.clients
+            .insert(
+                feishu_app_id,
+                CachedProjectClient {
+                    app_id,
+                    updated_at,
+                    client: client.clone(),
+                },
+            )
+            .await;
         Ok(client)
     }
 
@@ -378,7 +385,7 @@ impl ProjectFeishuAppStore {
         .bind(is_active)
         .execute(&self.pool)
         .await?;
-        self.clients.write().await.remove(&feishu_app_id);
+        self.clients.invalidate(&feishu_app_id).await;
         if result.rows_affected() == 0 {
             return Ok(None);
         }

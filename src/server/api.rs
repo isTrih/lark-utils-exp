@@ -791,14 +791,7 @@ async fn list_feishu_sources(
 ) -> ApiResult<Vec<query::FeishuSourceDto>> {
     crate::server::auth::require_global_query(depot)?;
     let state = state_from_depot(depot)?;
-    let key = format!("feishu-sources:{}:{}", page.limit(), page.offset());
-    let cache = state.query_cache.clone();
-    let pool = state.pool.clone();
-    let data = cache
-        .get_or_try_insert(key, || async move {
-            query::list_feishu_sources(&pool, page).await
-        })
-        .await?;
+    let data = query::list_feishu_sources(&state.pool, page).await?;
     Ok(Json(data))
 }
 
@@ -820,14 +813,7 @@ async fn pending_summary(depot: &mut Depot) -> ApiResult<query::PendingSummaryDt
 async fn list_videos(page: PageQuery, depot: &mut Depot) -> ApiResult<Vec<query::VideoContentDto>> {
     crate::server::auth::require_global_query(depot)?;
     let state = state_from_depot(depot)?;
-    let key = format!("videos:{}:{}", page.limit(), page.offset());
-    let cache = state.query_cache.clone();
-    let pool = state.pool.clone();
-    let data = cache
-        .get_or_try_insert(key, || async move {
-            query::list_video_contents(&pool, page).await
-        })
-        .await?;
+    let data = query::list_video_contents(&state.pool, page).await?;
     Ok(Json(data))
 }
 
@@ -838,14 +824,7 @@ async fn list_video_metrics(
 ) -> ApiResult<Vec<query::VideoMetricDto>> {
     crate::server::auth::require_global_query(depot)?;
     let state = state_from_depot(depot)?;
-    let key = format!("video-metrics:{}:{}", page.limit(), page.offset());
-    let cache = state.query_cache.clone();
-    let pool = state.pool.clone();
-    let data = cache
-        .get_or_try_insert(key, || async move {
-            query::list_video_metrics(&pool, page).await
-        })
-        .await?;
+    let data = query::list_video_metrics(&state.pool, page).await?;
     Ok(Json(data))
 }
 
@@ -859,14 +838,7 @@ async fn list_video_trace_metrics(
         .map_err(|error| ApiError::bad_request(error.to_string()))?;
     let state = state_from_depot(depot)?;
     authorize_content_scope(depot, &state.pool, filters.content_config_id).await?;
-    let key = cache_key("video-trace-metrics", &filters)?;
-    let cache = state.query_cache.clone();
-    let pool = state.pool.clone();
-    let data = cache
-        .get_or_try_insert(key, || async move {
-            query::list_video_trace_metrics(&pool, filters).await
-        })
-        .await?;
+    let data = query::list_video_trace_metrics(&state.pool, filters).await?;
     Ok(Json(data))
 }
 
@@ -877,14 +849,7 @@ async fn list_live_sessions(
 ) -> ApiResult<Vec<query::LiveSessionDto>> {
     crate::server::auth::require_global_query(depot)?;
     let state = state_from_depot(depot)?;
-    let key = format!("live-sessions:{}:{}", page.limit(), page.offset());
-    let cache = state.query_cache.clone();
-    let pool = state.pool.clone();
-    let data = cache
-        .get_or_try_insert(key, || async move {
-            query::list_live_sessions(&pool, page).await
-        })
-        .await?;
+    let data = query::list_live_sessions(&state.pool, page).await?;
     Ok(Json(data))
 }
 
@@ -898,14 +863,7 @@ async fn list_videos_with_metrics(
         .map_err(|error| ApiError::bad_request(error.to_string()))?;
     let state = state_from_depot(depot)?;
     authorize_content_scope(depot, &state.pool, filters.content_config_id).await?;
-    let key = cache_key("videos-with-metrics", &filters)?;
-    let cache = state.query_cache.clone();
-    let pool = state.pool.clone();
-    let data = cache
-        .get_or_try_insert(key, || async move {
-            query::list_videos_with_metrics(&pool, filters).await
-        })
-        .await?;
+    let data = query::list_videos_with_metrics(&state.pool, filters).await?;
     Ok(Json(data))
 }
 
@@ -1137,14 +1095,7 @@ async fn list_videos_v2(
         filters.content_config_id,
     )
     .await?;
-    let key = cache_key("v2-videos", &filters)?;
-    let cache = state.query_cache.clone();
-    let pool = state.pool.clone();
-    let data = cache
-        .get_or_try_insert(key, || async move {
-            query::list_video_contents_v2(&pool, filters).await
-        })
-        .await?;
+    let data = query::list_video_contents_v2(&state.pool, filters).await?;
     Ok(Json(data))
 }
 
@@ -1167,14 +1118,7 @@ async fn list_live_sessions_v2(
         filters.content_config_id,
     )
     .await?;
-    let key = cache_key("v2-live-sessions", &filters)?;
-    let cache = state.query_cache.clone();
-    let pool = state.pool.clone();
-    let data = cache
-        .get_or_try_insert(key, || async move {
-            query::list_live_sessions_v2(&pool, filters).await
-        })
-        .await?;
+    let data = query::list_live_sessions_v2(&state.pool, filters).await?;
     Ok(Json(data))
 }
 
@@ -1197,14 +1141,7 @@ async fn list_feishu_sources_v2(
         filters.content_config_id,
     )
     .await?;
-    let key = cache_key("v2-feishu-sources", &filters)?;
-    let cache = state.query_cache.clone();
-    let pool = state.pool.clone();
-    let data = cache
-        .get_or_try_insert(key, || async move {
-            query::list_feishu_sources_v2(&pool, filters).await
-        })
-        .await?;
+    let data = query::list_feishu_sources_v2(&state.pool, filters).await?;
     Ok(Json(data))
 }
 

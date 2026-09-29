@@ -7,7 +7,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 const QUERY_CACHE_TTL: Duration = Duration::from_secs(5 * 60);
-const QUERY_CACHE_MAX_COMPRESSED_BYTES: u64 = 128 * 1024 * 1024;
+const QUERY_CACHE_MAX_COMPRESSED_BYTES: u64 = 32 * 1024 * 1024;
+const QUERY_CACHE_MAX_ENTRY_BYTES: usize = 512 * 1024;
 const QUERY_CACHE_ZSTD_LEVEL: i32 = 1;
 
 /// 查询接口缓存。
@@ -36,7 +37,7 @@ impl QueryCache {
 
     pub async fn get_or_try_insert<T, Fut, F>(&self, key: String, loader: F) -> anyhow::Result<T>
     where
-        T: Serialize + DeserializeOwned + Clone + Send + Sync + 'static,
+        T: Serialize + DeserializeOwned,
         Fut: Future<Output = anyhow::Result<T>>,
         F: FnOnce() -> Fut,
     {
@@ -58,7 +59,10 @@ impl QueryCache {
 
         let data = loader().await?;
         match encode_cache_value(&data) {
-            Ok(value) => self.inner.insert(versioned_key, value).await,
+            Ok(value) if cacheable_size(value.len()) => {
+                self.inner.insert(versioned_key, value).await
+            }
+            Ok(_) => {}
             Err(error) => {
                 // 缓存失败不能把已经成功的业务查询变成 HTTP 失败。
                 tracing::warn!(error = ?error, "查询结果压缩缓存失败，本次直接返回数据库结果");
@@ -90,15 +94,19 @@ impl QueryCache {
     }
 }
 
+fn cacheable_size(compressed_bytes: usize) -> bool {
+    compressed_bytes <= QUERY_CACHE_MAX_ENTRY_BYTES
+}
+
 fn encode_cache_value<T: Serialize>(value: &T) -> anyhow::Result<Arc<[u8]>> {
-    let json = serde_json::to_vec(value)?;
-    let compressed = zstd::stream::encode_all(json.as_slice(), QUERY_CACHE_ZSTD_LEVEL)?;
-    Ok(Arc::from(compressed))
+    let mut encoder = zstd::stream::Encoder::new(Vec::new(), QUERY_CACHE_ZSTD_LEVEL)?;
+    serde_json::to_writer(&mut encoder, value)?;
+    Ok(Arc::from(encoder.finish()?))
 }
 
 fn decode_cache_value<T: DeserializeOwned>(value: &[u8]) -> anyhow::Result<T> {
-    let json = zstd::stream::decode_all(value)?;
-    Ok(serde_json::from_slice(&json)?)
+    let decoder = zstd::stream::Decoder::new(value)?;
+    Ok(serde_json::from_reader(decoder)?)
 }
 
 /// 写操作失败也可能已经产生部分提交；始终尝试共享失效，同时保留原始业务错误。
@@ -149,5 +157,11 @@ mod tests {
     #[test]
     fn compressed_cache_rejects_invalid_payload() {
         assert!(decode_cache_value::<CachedRows>(b"not-zstd").is_err());
+    }
+
+    #[test]
+    fn oversized_compressed_result_is_not_cacheable() {
+        assert!(cacheable_size(QUERY_CACHE_MAX_ENTRY_BYTES));
+        assert!(!cacheable_size(QUERY_CACHE_MAX_ENTRY_BYTES + 1));
     }
 }
