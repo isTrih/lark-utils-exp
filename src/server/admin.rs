@@ -212,11 +212,7 @@ pub fn routes() -> Router {
                 .get(get_xingtu_session_upload_token),
         )
         .push(crate::server::admin_sheet::routes())
-        .push(
-            Router::with_path("feishu/bitable/tables")
-                .hoop(require_default_actor)
-                .get(list_bitable_tables),
-        )
+        .push(Router::with_path("feishu/bitable/tables").get(list_bitable_tables))
         .push(Router::with_path("feishu/chats").get(list_bot_chats))
         .push(Router::with_path("feishu/chats/{chat_id}/members").get(list_chat_members))
 }
@@ -2219,7 +2215,7 @@ async fn list_bot_chats(
 #[endpoint(
     tags("admin"),
     summary = "根据飞书多维表链接枚举数据表",
-    description = "从 wiki/base 链接提取 app_token，以应用身份请求飞书数据表列表；page_size 固定为 99，并透传飞书官方 code/data/msg 响应。"
+    description = "从 wiki/base 链接提取 app_token，以应用身份请求飞书数据表列表；page_size 固定为 99，并透传飞书官方 code/data/msg 响应。默认应用管理员可省略 project_id；非默认应用必须指定拥有配置权限的 project_id，并使用该项目绑定的飞书应用。"
 )]
 async fn list_bitable_tables(
     query: FeishuBitableTablesQuery,
