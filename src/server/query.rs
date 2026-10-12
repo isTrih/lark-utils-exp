@@ -219,6 +219,8 @@ pub struct LiveSessionDto {
     pub cumulative_viewer_count: Option<i64>,
     pub live_exposure_pv: Option<i64>,
     pub acu: Option<f64>,
+    /// 数据库中的真实直播时长，单位为秒；缺失时返回 null，不补零。
+    pub live_duration_seconds: Option<i64>,
     pub audit_result: Option<String>,
     pub label: Option<String>,
     /// 审核扩展字段；顶层机密字段 `key` 永不返回。
@@ -896,6 +898,7 @@ pub async fn list_live_sessions(
             cumulative_viewer_count,
             live_exposure_pv,
             acu::float8 AS acu,
+            live_duration_seconds,
             audit_result,
             label,
             audit_extra,
@@ -922,6 +925,7 @@ pub async fn list_live_sessions(
                 cumulative_viewer_count: row.try_get("cumulative_viewer_count")?,
                 live_exposure_pv: row.try_get("live_exposure_pv")?,
                 acu: row.try_get("acu")?,
+                live_duration_seconds: row.try_get("live_duration_seconds")?,
                 audit_result: row.try_get("audit_result")?,
                 label: row.try_get("label")?,
                 audit_extra: crate::server::audit_extra_query::redact_audit_extra(
@@ -1681,7 +1685,7 @@ pub async fn list_live_sessions_v2(
         r#"
         SELECT l.content_config_id, l.live_room_id, l.start_time, l.anchor_name, l.anchor_uid,
             l.title, l.cumulative_viewer_count, l.live_exposure_pv,
-            l.acu::float8 AS acu, l.audit_result, l.label, l.audit_extra, l.last_seen_at
+            l.acu::float8 AS acu, l.live_duration_seconds, l.audit_result, l.label, l.audit_extra, l.last_seen_at
         FROM live_session l
         JOIN xingtu_activity_content_config c ON c.content_config_id = l.content_config_id
         WHERE ($1::bigint IS NULL OR c.activity_period_id = $1)
@@ -1718,6 +1722,7 @@ pub async fn list_live_sessions_v2(
                 cumulative_viewer_count: row.try_get("cumulative_viewer_count")?,
                 live_exposure_pv: row.try_get("live_exposure_pv")?,
                 acu: row.try_get("acu")?,
+                live_duration_seconds: row.try_get("live_duration_seconds")?,
                 audit_result: row.try_get("audit_result")?,
                 label: row.try_get("label")?,
                 audit_extra: crate::server::audit_extra_query::redact_audit_extra(

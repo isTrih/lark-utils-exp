@@ -2,7 +2,9 @@ use chrono::{DateTime, Duration, NaiveDate, Utc};
 use futures::FutureExt;
 use lark_exp::server::error::ApiError;
 use lark_exp::server::login::{AuthenticatedSession, ProjectPermission};
-use lark_exp::server::query::PageQuery;
+use lark_exp::server::query::{
+    OperationalContentQuery, PageQuery, list_live_sessions, list_live_sessions_v2,
+};
 use lark_exp::server::temporary_access::{
     CreateTemporaryTokenRequest, UpdateTemporaryTokenRequest, authenticate_token, create_token,
     list_tokens, revoke_token, update_token_uids,
@@ -230,6 +232,159 @@ async fn fixture_data(
         .bind(pv)
         .execute(pool)
         .await?;
+    }
+    Ok(())
+}
+
+/// 用真实 PostgreSQL 验证查询及 JSON 契约；计算仅模拟前端消费方式。
+async fn live_duration_contract(
+    pool: &PgPool,
+    project_id: i64,
+    primary: &PeriodFixture,
+    second: &PeriodFixture,
+    other: &PeriodFixture,
+) -> anyhow::Result<()> {
+    let samples = [
+        ("00123", Some(100.0), Some(60_i64)),
+        ("00123", Some(10.0), Some(540)),
+        ("invalid", None, Some(60)),
+        ("invalid", Some(100.0), None),
+        ("invalid", Some(100.0), Some(0)),
+        ("zero", Some(0.0), Some(60)),
+    ];
+    for (index, (uid, acu, duration)) in samples.iter().enumerate() {
+        sqlx::query(
+            "INSERT INTO live_session (content_config_id, feishu_source_id, live_room_id, start_time, anchor_uid, acu, live_duration_seconds, last_seen_at) VALUES ($1, $2, $3, TIMESTAMP '2026-10-05 23:59:59.999999', $4, $5, $6, TIMESTAMPTZ '2027-01-01 00:00:00+08' + $7 * interval '1 second')",
+        )
+        .bind(primary.live_config_id)
+        .bind(primary.live_source_id)
+        .bind(format!("duration-{index}"))
+        .bind(uid)
+        .bind(acu)
+        .bind(duration)
+        .bind(index as f64)
+        .execute(pool)
+        .await?;
+    }
+    // 同一天、同 UID 的其他期次和其他项目不能进入筛选结果。
+    for fixture in [second, other] {
+        sqlx::query("INSERT INTO live_session (content_config_id, feishu_source_id, live_room_id, start_time, anchor_uid, acu, live_duration_seconds) VALUES ($1, $2, 'duration-foreign', TIMESTAMP '2026-10-05 12:00:00', '00123', 999, 999)")
+            .bind(fixture.live_config_id)
+            .bind(fixture.live_source_id)
+            .execute(pool)
+            .await?;
+    }
+    for (offset, (_, acu, duration)) in samples.iter().rev().enumerate() {
+        let page = list_live_sessions(
+            pool,
+            PageQuery {
+                limit: Some(1),
+                offset: Some(offset as i64),
+            },
+        )
+        .await?;
+        assert_eq!(page.len(), 1);
+        assert_eq!(page[0].acu, *acu);
+        assert_eq!(page[0].live_duration_seconds, *duration);
+        let json = serde_json::to_value(&page[0])?;
+        assert_eq!(json["live_duration_seconds"], json!(duration));
+    }
+    let filters = OperationalContentQuery {
+        activity_period_id: Some(primary.period_id),
+        content_config_id: Some(primary.live_config_id),
+        date_from: NaiveDate::from_ymd_opt(2026, 10, 5),
+        date_to: NaiveDate::from_ymd_opt(2026, 10, 5),
+        limit: Some(1),
+        ..Default::default()
+    };
+    let mut cursor = None;
+    let mut rows = Vec::new();
+    loop {
+        let page = list_live_sessions_v2(
+            pool,
+            OperationalContentQuery {
+                cursor: cursor.clone(),
+                ..filters.clone()
+            },
+        )
+        .await?;
+        assert_eq!(page.meta.total, samples.len() as i64);
+        rows.extend(page.data);
+        if !page.meta.has_more {
+            assert!(page.meta.next_cursor.is_none());
+            break;
+        }
+        assert!(page.meta.next_cursor.is_some());
+        assert_ne!(page.meta.next_cursor, cursor);
+        cursor = page.meta.next_cursor;
+    }
+    assert_eq!(rows.len(), samples.len());
+    for (row, (uid, acu, duration)) in rows.iter().zip(samples.iter().rev()) {
+        assert_eq!(row.content_config_id, primary.live_config_id);
+        assert_eq!(row.anchor_uid.as_deref(), Some(*uid));
+        assert_eq!(row.acu, *acu);
+        assert_eq!(
+            serde_json::to_value(row)?["live_duration_seconds"],
+            json!(duration)
+        );
+    }
+    let frontend_weighted_acu = |uid: &str| {
+        let (sum, seconds) = rows
+            .iter()
+            .filter(|row| row.anchor_uid.as_deref() == Some(uid))
+            .filter_map(|row| Some((row.acu?, row.live_duration_seconds?)))
+            .filter(|(_, duration)| *duration > 0)
+            .fold((0.0, 0_i64), |(sum, seconds), (acu, duration)| {
+                (sum + acu * duration as f64, seconds + duration)
+            });
+        (seconds > 0).then(|| sum / seconds as f64)
+    };
+    assert_eq!(frontend_weighted_acu("00123"), Some(19.0));
+    assert_eq!(frontend_weighted_acu("zero"), Some(0.0));
+    assert_eq!(frontend_weighted_acu("invalid"), None);
+    assert_eq!(frontend_weighted_acu("missing"), None);
+    let mismatch = list_live_sessions_v2(
+        pool,
+        OperationalContentQuery {
+            activity_period_id: Some(second.period_id),
+            ..filters.clone()
+        },
+    )
+    .await?;
+    assert_eq!(mismatch.meta.total, 0);
+
+    let uids = vec!["00123".to_owned(), "invalid".to_owned(), "zero".to_owned()];
+    for offset in 0..samples.len() {
+        let page = checked(
+            lives_latest(
+                pool,
+                project_id,
+                &uids,
+                TemporaryDataQuery {
+                    activity_period_id: Some(primary.period_id),
+                    date_from: filters.date_from,
+                    date_to: filters.date_to,
+                    limit: Some(1),
+                    offset: Some(offset as i64),
+                    ..Default::default()
+                },
+            )
+            .await,
+        )?;
+        assert_eq!(page.meta.total, samples.len() as i64);
+        let row = &page.data[0];
+        let index = row
+            .content
+            .live_room_id
+            .strip_prefix("duration-")
+            .unwrap()
+            .parse::<usize>()?;
+        assert_eq!(row.content.content_config_id, primary.live_config_id);
+        assert_eq!(row.content.acu, samples[index].1);
+        assert_eq!(
+            serde_json::to_value(row)?["live_duration_seconds"],
+            json!(samples[index].2)
+        );
     }
     Ok(())
 }
@@ -995,6 +1150,7 @@ async fn contract(pool: &PgPool) -> anyhow::Result<()> {
     )
     .await;
     expiry_contract(pool, &migrations, &main_user, project_id).await?;
+    live_duration_contract(pool, project_id, &primary, &second, &other).await?;
     Ok(())
 }
 

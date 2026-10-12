@@ -843,7 +843,11 @@ async fn list_video_trace_metrics(
     Ok(Json(data))
 }
 
-#[endpoint(tags("queries"), summary = "查询直播场次最新数据")]
+#[endpoint(
+    tags("queries"),
+    summary = "查询直播场次最新数据",
+    description = "同时返回 acu 和 live_duration_seconds（数据库真实秒数，缺失为 null）；可遍历全部 offset 分页，在前端按主播汇总。"
+)]
 async fn list_live_sessions(
     page: PageQuery,
     depot: &mut Depot,
@@ -1100,7 +1104,11 @@ async fn list_videos_v2(
     Ok(Json(data))
 }
 
-#[endpoint(tags("queries"), summary = "统一分页查询直播内容")]
+#[endpoint(
+    tags("queries"),
+    summary = "统一分页查询直播内容",
+    description = "同时返回 acu 和 live_duration_seconds（数据库真实秒数，缺失为 null）；保留期次、内容配置和北京时间日期筛选，按 has_more 与 next_cursor 遍历筛选范围内的全部场次。"
+)]
 async fn list_live_sessions_v2(
     filters: query::OperationalContentQuery,
     depot: &mut Depot,
@@ -1309,6 +1317,22 @@ mod tests {
         }
 
         let document_value = serde_json::to_value(&openapi).unwrap();
+        let schemas = document_value["components"]["schemas"].as_object().unwrap();
+        let live_schema = schemas
+            .iter()
+            .find(|(name, _)| {
+                name.ends_with("LiveSessionDto") && !name.ends_with("AuditExtraLiveSessionDto")
+            })
+            .expect("LiveSessionDto 必须进入 OpenAPI")
+            .1;
+        let duration = &live_schema["properties"]["live_duration_seconds"];
+        let duration_type = duration["type"].to_string();
+        assert!(duration_type.contains("integer"), "{duration}");
+        assert!(
+            duration_type.contains("null") || duration["nullable"] == true,
+            "{duration}"
+        );
+        assert!(live_schema["properties"].get("acu").is_some());
         let operation = &document_value["paths"]["api/v1/queries/v2/audit-extra/search"]["post"];
         assert_eq!(operation["requestBody"]["required"], true);
         for status in ["200", "400", "404"] {

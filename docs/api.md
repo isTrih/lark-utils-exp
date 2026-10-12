@@ -1047,6 +1047,13 @@ GET /api/v1/queries/v2/feishu-sources
 去除首尾空白后的完整标签做忽略大小写精确匹配；`search` 会同时模糊搜索视频 ID、标题、
 作者名称和标签。旧裸数组接口继续保留兼容。
 
+直播 V1/V2 共用 `LiveSessionDto`，同时返回 `acu: number | null` 和
+`live_duration_seconds: number | null`。时长为数据库真实秒数，缺失时为 `null`，不会补零。
+前端按相同筛选条件遍历全部分页后，可按 `anchor_uid` 计算
+`Σ(acu × live_duration_seconds) / Σ(live_duration_seconds)`：仅纳入 ACU 非空且时长大于 0
+的场次，ACU 为 0 仍纳入；没有有效场次时结果为 `null`。例如 ACU 为 100、10，时长为
+60、540 秒时，结果为 19。临时直播接口也返回同一数据库时长字段。
+
 `date_from`/`date_to` 都按 `Asia/Shanghai` 业务日期解释。视频列表筛选发布时间，直播列表筛选
 开播时间；开始日从 `00:00:00` 起，结束日包含到 `23:59:59` 以及其后的小数秒。实现使用
 “结束日下一天 00:00:00 之前”的半开区间，因此不会漏掉带微秒的记录，也不会包含下一日零点。
@@ -1315,6 +1322,7 @@ curl "https://api.example.com/api/v1/queries/live-sessions?limit=50&offset=0"
     "cumulative_viewer_count": 5600,
     "live_exposure_pv": 8800,
     "acu": 82.5,
+    "live_duration_seconds": 3600,
     "audit_result": null,
     "last_seen_at": "2026-07-05T23:59:59+08:00"
   }
