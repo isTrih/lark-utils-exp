@@ -661,7 +661,7 @@ async fn operational_reliability_database_contracts() -> anyhow::Result<()> {
     repository
         .finish_run_failure(
             batch_run_id,
-            "partially_failed",
+            "partial_failed",
             "partial_failure",
             "批量运行部分失败",
         )
@@ -1220,8 +1220,9 @@ async fn operational_reliability_database_contracts() -> anyhow::Result<()> {
         .bind(live_content_config_id)
         .execute(&pool)
         .await?;
-    sqlx::query("DELETE FROM workflow_run WHERE workflow_run_id = $1")
+    sqlx::query("DELETE FROM workflow_run WHERE workflow_run_id IN ($1, $2)")
         .bind(project_run_id)
+        .bind(batch_run_id)
         .execute(&pool)
         .await?;
     sqlx::query("DELETE FROM xingtu_activity_period WHERE activity_period_id = $1")

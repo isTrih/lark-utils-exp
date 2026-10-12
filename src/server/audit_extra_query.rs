@@ -975,7 +975,9 @@ pub async fn total_video_play_below_author_total(
     }))
 }
 
-fn video_from_row(row: sqlx::postgres::PgRow) -> Result<AuditExtraVideoDto, sqlx::Error> {
+pub(crate) fn video_from_row(
+    row: sqlx::postgres::PgRow,
+) -> Result<AuditExtraVideoDto, sqlx::Error> {
     let stat_date: Option<NaiveDate> = row.try_get("stat_date")?;
     let latest_metric = stat_date
         .map(|stat_date| {
@@ -1018,7 +1020,9 @@ fn video_from_row(row: sqlx::postgres::PgRow) -> Result<AuditExtraVideoDto, sqlx
     })
 }
 
-fn live_from_row(row: sqlx::postgres::PgRow) -> Result<AuditExtraLiveSessionDto, sqlx::Error> {
+pub(crate) fn live_from_row(
+    row: sqlx::postgres::PgRow,
+) -> Result<AuditExtraLiveSessionDto, sqlx::Error> {
     Ok(AuditExtraLiveSessionDto {
         content_config_id: row.try_get("content_config_id")?,
         live_room_id: row.try_get("live_room_id")?,
@@ -1050,7 +1054,7 @@ fn live_from_row(row: sqlx::postgres::PgRow) -> Result<AuditExtraLiveSessionDto,
     })
 }
 
-fn page<T>(data: Vec<T>, total: i64, limit: i64, offset: i64) -> AuditExtraPageDto<T> {
+pub(crate) fn page<T>(data: Vec<T>, total: i64, limit: i64, offset: i64) -> AuditExtraPageDto<T> {
     let returned = i64::try_from(data.len()).unwrap_or(i64::MAX);
     let next_offset = offset.saturating_add(returned);
     let has_more = next_offset < total;

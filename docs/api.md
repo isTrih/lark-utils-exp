@@ -33,6 +33,10 @@ https://api.example.com
 访问默认管理员授予的项目，并按 `can_manage` 决定是否可编辑项目和期次。为兼容内部运维，
 `MUTATION_API_TOKEN` 仍等价于默认管理员；`INTERNAL_API_TOKEN` 只允许读取全部查询接口。
 
+临时项目 UID 授权使用独立的只读 Token 和 `/api/v1/temporary/**` 接口。其管理接口仅允许
+主应用用户 JWT，运维 Token 和非主应用均不可操作；接口、字段和生命周期见
+[临时项目 UID 只读访问](./temporary-access.md)。
+
 ### 飞书登录
 
 1. `GET /api/v1/auth/apps` 获取可选登录应用；`feishu_app_id=null` 表示由环境变量

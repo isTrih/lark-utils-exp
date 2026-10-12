@@ -13,6 +13,8 @@ pub mod query;
 pub mod scheduler;
 pub mod secret_store;
 pub mod state;
+pub mod temporary_access;
+pub mod temporary_query;
 
 use crate::config::DatabaseConfig;
 use crate::lark::message_history::CardMessageHistoryRepository;
@@ -139,7 +141,8 @@ async fn startup_database_self_check(pool: &PgPool) -> anyhow::Result<(u64, u64)
             'xingtu_activity_content_config',
             'workflow_run',
             'workflow_step',
-            'auth_session'
+            'auth_session',
+            'temporary_access_token'
         ]) AS required(table_name)
         WHERE to_regclass(required.table_name) IS NULL
         "#,
