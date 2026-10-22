@@ -81,16 +81,18 @@ impl XingtuAccountRepository {
         &self,
         xingtu_account_id: &str,
         session: &XingtuSession,
-    ) -> anyhow::Result<()> {
+    ) -> anyhow::Result<DateTime<Utc>> {
         if xingtu_account_id.trim().is_empty() {
             return Err(anyhow!("xingtu_account_id 不能为空"));
         }
+        session.validate()?;
 
         let encrypted_payload = self
             .cipher
             .encrypt_session(xingtu_account_id.trim(), session)?;
 
-        sqlx::query(
+        let mut tx = self.pool.begin().await?;
+        let received_at = sqlx::query_scalar(
             r#"
             INSERT INTO xingtu_login_session (
                 xingtu_account_id,
@@ -114,16 +116,21 @@ impl XingtuAccountRepository {
                 encrypted_payload = EXCLUDED.encrypted_payload,
                 encryption_key_id = EXCLUDED.encryption_key_id,
                 received_at = now()
+            RETURNING received_at
             "#,
         )
         .bind(xingtu_account_id.trim())
         .bind(encrypted_payload)
         .bind(self.cipher.key_id())
-        .execute(&self.pool)
+        .fetch_one(&mut *tx)
         .await
         .with_context(|| format!("写入星图登录态失败：{xingtu_account_id}"))?;
 
-        Ok(())
+        sqlx::query("UPDATE xingtu_project_account SET session_status = 'unknown', last_checked_at = NULL, last_error = NULL WHERE xingtu_account_id = $1")
+            .bind(xingtu_account_id.trim())
+            .execute(&mut *tx).await?;
+        tx.commit().await?;
+        Ok(received_at)
     }
 
     /// 读取所有已保存登录态，服务启动时用于恢复内存客户端。
@@ -253,29 +260,63 @@ impl XingtuAccountRepository {
     pub async fn update_session_check_status(
         &self,
         xingtu_account_id: &str,
-        valid: bool,
+        valid: Option<bool>,
         error_message: Option<&str>,
-    ) -> anyhow::Result<()> {
+        received_at: DateTime<Utc>,
+    ) -> anyhow::Result<bool> {
+        let mut tx = self.pool.begin().await?;
+        // 只在落库期间锁定凭证，防止旧请求覆盖较新上传的登录态。
+        let current: Option<DateTime<Utc>> = sqlx::query_scalar(
+            "SELECT received_at FROM xingtu_login_session WHERE xingtu_account_id = $1 FOR UPDATE",
+        )
+        .bind(xingtu_account_id)
+        .fetch_optional(&mut *tx)
+        .await?;
+        if current != Some(received_at) {
+            tx.rollback().await?;
+            return Ok(false);
+        }
         sqlx::query(
             r#"
             UPDATE xingtu_project_account
             SET
-                session_status = CASE WHEN $2 THEN 'valid'::xingtu_session_status ELSE 'invalid'::xingtu_session_status END,
+                session_status = CASE WHEN $2 IS NULL THEN session_status WHEN $2 THEN 'valid'::xingtu_session_status ELSE 'invalid'::xingtu_session_status END,
                 last_checked_at = now(),
                 last_valid_at = CASE WHEN $2 THEN now() ELSE last_valid_at END,
-                last_invalid_at = CASE WHEN $2 THEN last_invalid_at ELSE now() END,
-                last_error = $3
+                last_invalid_at = CASE WHEN $2 = false THEN now() ELSE last_invalid_at END,
+                last_error = CASE WHEN $2 = true THEN NULL ELSE $3 END
             WHERE xingtu_account_id = $1
             "#,
         )
         .bind(xingtu_account_id)
         .bind(valid)
         .bind(error_message)
-        .execute(&self.pool)
+        .execute(&mut *tx)
         .await
         .with_context(|| format!("更新星图登录态检查状态失败：{xingtu_account_id}"))?;
 
-        Ok(())
+        tx.commit().await?;
+        Ok(true)
+    }
+
+    /// 将检测使用的凭证和版本一起读取，避免内存客户端与数据库凭证版本不一致。
+    pub async fn session_for_check(
+        &self,
+        account_id: &str,
+    ) -> anyhow::Result<(DateTime<Utc>, XingtuSession)> {
+        let row = sqlx::query(
+            "SELECT received_at, encrypted_payload, encryption_key_id FROM xingtu_login_session WHERE xingtu_account_id = $1",
+        )
+        .bind(account_id)
+        .fetch_one(&self.pool)
+        .await?;
+        let key_id: Option<String> = row.try_get("encryption_key_id")?;
+        if key_id.as_deref() != Some(self.cipher.key_id()) {
+            return Err(anyhow!("星图登录态密钥标识不匹配：{account_id}"));
+        }
+        let payload: Vec<u8> = row.try_get("encrypted_payload")?;
+        let session = self.cipher.decrypt_session(account_id, &payload)?;
+        Ok((row.try_get("received_at")?, session))
     }
 }
 
@@ -298,7 +339,7 @@ impl XingtuSessionRegistry {
         &self,
         xingtu_account_id: &str,
         session: XingtuSession,
-    ) -> anyhow::Result<()> {
+    ) -> anyhow::Result<crate::xingtu::XingtuClient> {
         if xingtu_account_id.trim().is_empty() {
             return Err(anyhow!("xingtu_account_id 不能为空"));
         }
@@ -308,8 +349,8 @@ impl XingtuSessionRegistry {
         self.clients
             .write()
             .await
-            .insert(xingtu_account_id.trim().to_string(), client);
-        Ok(())
+            .insert(xingtu_account_id.trim().to_string(), client.clone());
+        Ok(client)
     }
 
     /// 获取某个项目账号的星图客户端。

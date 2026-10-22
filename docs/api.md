@@ -240,6 +240,11 @@ Git 提交。`git_commit` 与 `built_at` 同时写入镜像 OCI labels 和程序
 Cookie/CSRF 明文。部署必须配置 `XINGTU_SESSION_ENCRYPTION_KEY`，或显式复用
 `API_DATA_ENCRYPTION_KEY`。
 
+上传会先将旧检测状态重置为 `unknown`，再立即用新凭证校验并刷新状态。明确成功标为
+`valid`，星图明确返回 `11001`（用户未登录）才标为 `invalid`。网络、限流、权限或响应
+格式异常保留为 `unknown`，记录检测错误；凭证保存成功仍返回 `{ "ok": true }`。
+上传校验本身不发送失效通知。有效凭证会清除旧失效通知的冷却状态。
+
 请求体：
 
 | 字段 | 类型 | 必填 | 说明 |
@@ -278,6 +283,10 @@ curl -X POST "https://api.example.com/api/v1/xingtu/sessions" \
 ### `GET /api/v1/xingtu/sessions/{account_id}/check`
 
 检查指定星图账号登录态是否有效。
+
+检测从数据库读取最新凭证。网络或响应异常返回错误，记录检查时间和错误原因，但保留最近
+一次已确认的 `session_status`，不发送失效通知。旧凭证的检测结果不会覆盖新上传凭证。
+批量巡检遇到一个账号检测异常时继续处理其他账号，全部完成后汇总错误。
 
 路径参数：
 

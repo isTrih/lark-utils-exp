@@ -547,7 +547,11 @@ where
     }
 }
 
-#[endpoint(tags("xingtu"), summary = "写入或更新星图登录态")]
+#[endpoint(
+    tags("xingtu"),
+    summary = "写入或更新星图登录态",
+    description = "保存新凭证后立即检测并刷新账号状态；检测异常时新凭证保留为 unknown，保存仍返回 ok=true，不误报为失效。"
+)]
 async fn upsert_xingtu_session(
     body: RequiredJsonBody<UpsertSessionRequest>,
     depot: &mut Depot,
@@ -571,7 +575,11 @@ async fn upsert_xingtu_session(
     Ok(Json(OkResponse { ok: true }))
 }
 
-#[endpoint(tags("xingtu"), summary = "检查指定星图账号登录态")]
+#[endpoint(
+    tags("xingtu"),
+    summary = "检查指定星图账号登录态",
+    description = "只有星图明确返回未登录才标记 invalid；网络、限流或响应异常返回检测错误，保留最近已确认状态，不发送登录失效通知。"
+)]
 async fn check_xingtu_session(
     path: AccountPath,
     depot: &mut Depot,

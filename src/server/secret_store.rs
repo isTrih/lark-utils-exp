@@ -33,6 +33,14 @@ pub struct ProjectFeishuCredentialCipher {
 }
 
 impl SessionCipher {
+    #[cfg(test)]
+    pub(crate) fn for_test() -> Self {
+        Self {
+            key: [0x31; 32],
+            key_id: "test".to_owned(),
+        }
+    }
+
     /// 登录态密钥优先独立配置；未配置时可复用 API 数据保护密钥。
     pub fn from_env() -> anyhow::Result<Self> {
         let encoded = env_value(SESSION_KEY_ENV)

@@ -36,6 +36,31 @@ use std::{
 };
 use tokio::sync::Mutex;
 
+/// 检测失败只记录诊断，保留最近一次已确认状态；检测结果只属于发起时的凭证。
+pub(crate) async fn verify_and_record_login(
+    repository: &XingtuAccountRepository,
+    account_id: &str,
+    received_at: chrono::DateTime<Utc>,
+    client: &crate::xingtu::XingtuClient,
+) -> anyhow::Result<crate::xingtu::CheckSessionResult> {
+    let check = client.check_session().await;
+    let message = match &check {
+        Ok(result) => result.status_message.clone(),
+        Err(error) => Some(format!("登录态检测失败（未判定失效）：{error:#}")),
+    };
+    let updated = repository
+        .update_session_check_status(
+            account_id,
+            check.as_ref().ok().map(|result| result.valid),
+            message.as_deref(),
+            received_at,
+        )
+        .await?;
+    if !updated {
+        return Err(anyhow!("检测期间登录态已更新，已丢弃旧凭证的检测结果"));
+    }
+    check
+}
 const DEFAULT_PROJECT_CONCURRENCY: usize = 3;
 const MAX_PROJECT_CONCURRENCY: usize = 16;
 const DEFAULT_PROJECT_TIMEOUT_SECONDS: u64 = 60 * 60;
@@ -208,12 +233,31 @@ impl XingtuWorkflowService {
         xingtu_account_id: &str,
         session: XingtuSession,
     ) -> anyhow::Result<()> {
-        self.account_repo
+        let received_at = self
+            .account_repo
             .upsert_session(xingtu_account_id, &session)
             .await?;
-        self.session_registry
+        let client = self
+            .session_registry
             .set_session(xingtu_account_id, session)
             .await?;
+        match verify_and_record_login(&self.account_repo, xingtu_account_id, received_at, &client)
+            .await
+        {
+            Ok(result) if result.valid => {
+                if let Err(error) = self
+                    .workflow_run_repo
+                    .clear_notification("login_invalid", xingtu_account_id)
+                    .await
+                {
+                    tracing::error!(account_id = xingtu_account_id, error = ?error, "清理登录失效通知冷却状态失败");
+                }
+            }
+            Ok(_) => {}
+            Err(error) => {
+                tracing::warn!(account_id = xingtu_account_id, error = ?error, "登录态已保存，但即时校验未能确认状态");
+            }
+        }
         Ok(())
     }
 
@@ -1031,22 +1075,22 @@ impl XingtuWorkflowService {
         &self,
         account: &XingtuProjectAccount,
     ) -> anyhow::Result<LoginCheckResult> {
-        let client = self
-            .session_registry
-            .get_client(&account.xingtu_account_id)
+        let (received_at, session) = self
+            .account_repo
+            .session_for_check(&account.xingtu_account_id)
             .await?;
-        let check = client.check_session().await;
+        let client = crate::xingtu::XingtuClient::new()?;
+        client.set_session(session).await?;
+        let check = verify_and_record_login(
+            &self.account_repo,
+            &account.xingtu_account_id,
+            received_at,
+            &client,
+        )
+        .await;
 
         match check {
             Ok(result) => {
-                self.account_repo
-                    .update_session_check_status(
-                        &account.xingtu_account_id,
-                        result.valid,
-                        result.status_message.as_deref(),
-                    )
-                    .await?;
-
                 let notice_sent = if result.valid {
                     if let Err(error) = self
                         .workflow_run_repo
@@ -1074,24 +1118,7 @@ impl XingtuWorkflowService {
                     status_message: result.status_message,
                 })
             }
-            Err(error) => {
-                let message = format!("{error:?}");
-                self.account_repo
-                    .update_session_check_status(&account.xingtu_account_id, false, Some(&message))
-                    .await?;
-                let notice_sent = self
-                    .send_login_invalid_notice(account, Some(&message))
-                    .await
-                    .is_some();
-
-                Ok(LoginCheckResult {
-                    xingtu_account_id: account.xingtu_account_id.clone(),
-                    project: account.project.clone(),
-                    valid: false,
-                    notice_sent,
-                    status_message: Some(message),
-                })
-            }
+            Err(error) => Err(error.context("登录态检测失败，未修改有效性或发送失效通知")),
         }
     }
 
@@ -1099,11 +1126,25 @@ impl XingtuWorkflowService {
     pub async fn check_all_logins(&self) -> anyhow::Result<Vec<LoginCheckResult>> {
         let accounts = self.account_repo.list_login_check_accounts().await?;
         let mut results = Vec::with_capacity(accounts.len());
+        let mut failed = Vec::new();
 
         for account in accounts {
-            results.push(self.check_single_login(&account).await?);
+            match self.check_single_login(&account).await {
+                Ok(result) => results.push(result),
+                Err(error) => {
+                    tracing::warn!(account_id = %account.xingtu_account_id, error = ?error, "账号检测失败，继续巡检其他账号");
+                    failed.push(account.xingtu_account_id);
+                }
+            }
         }
-
+        if !failed.is_empty() {
+            return Err(anyhow!(
+                "登录态巡检完成：成功 {} 个，检测失败 {} 个（{}）；检测失败不代表登录失效",
+                results.len(),
+                failed.len(),
+                failed.join(",")
+            ));
+        }
         Ok(results)
     }
 

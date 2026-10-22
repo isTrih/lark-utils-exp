@@ -16,6 +16,9 @@ pub mod activity_config;
 pub mod data_import;
 pub mod trace;
 
+#[cfg(test)]
+mod session_check_tests;
+
 const XINGTU_BASE_URL: &str = "https://www.xingtu.cn";
 const XINGTU_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const XINGTU_REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
@@ -142,13 +145,23 @@ impl XingtuClient {
         let raw = self
             .get_json(&session, "/gw/api/demander/star_demander_basic_info", true)
             .await?;
-        let base_resp = parse_base_resp(&raw);
-        let valid = base_resp.as_ref().is_some_and(|base| base.status_code == 0);
+        let base_resp = parse_base_resp(&raw)
+            .ok_or_else(|| anyhow!("星图登录态检测响应缺少有效的 base_resp.status_code"))?;
+        let valid = match base_resp.status_code {
+            0 => true,
+            11001 => false,
+            code => {
+                return Err(anyhow!(
+                    "星图登录态检测未能确认身份：status_code={code} status_message={}",
+                    base_resp.status_message
+                ));
+            }
+        };
 
         Ok(CheckSessionResult {
             valid,
-            status_code: base_resp.as_ref().map(|base| base.status_code),
-            status_message: base_resp.map(|base| base.status_message),
+            status_code: Some(base_resp.status_code),
+            status_message: Some(base_resp.status_message),
             raw,
         })
     }
@@ -482,8 +495,7 @@ fn parse_base_resp(raw: &Value) -> Option<BaseResp> {
     Some(BaseResp {
         status_code: base_resp
             .get("status_code")
-            .and_then(Value::as_i64)
-            .unwrap_or_default(),
+            .and_then(|value| value.as_i64().or_else(|| value.as_str()?.parse().ok()))?,
         status_message: base_resp
             .get("status_message")
             .and_then(Value::as_str)
