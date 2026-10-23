@@ -66,6 +66,7 @@ pub fn routes() -> Router {
         .hoop(crate::server::error::request_context)
         .push(crate::server::login::routes())
         .push(crate::server::temporary_access::routes())
+        .push(crate::server::live_replay::routes())
         .push(crate::server::admin::routes())
         .push(
             Router::with_path("projects/{activity_period_id}/report/send")

@@ -6,8 +6,8 @@ use serde::{Deserialize, Serialize};
 use sqlx::PgPool;
 
 pub fn routes() -> Router {
-    Router::with_path("live-sessions/{live_room_id}/replay-url")
-        .hoop(crate::server::auth::require_mutation_token)
+    Router::with_path("admin/live-sessions/{live_room_id}/replay-url")
+        .hoop(crate::server::auth::require_internal_api_token)
         .get(get_replay_url)
 }
 
@@ -28,7 +28,7 @@ pub struct ReplayQuery {
 #[endpoint(
     tags("admin"),
     summary = "按直播场次 ID 查询回放链接",
-    description = "仅接受管理 Key（MUTATION_API_TOKEN，兼容 ADMIN_API_TOKEN）的 Bearer 鉴权。返回数据库最近同步的回放 URL 字符串；不存在、空链接或星图 player 的 code 为空时返回 JSON null。不会向星图实时申请新链接，已同步链接仍受星图有效期限制。结果缓存最多 5 分钟，业务写工作流完成后共享失效。"
+    description = "仅接受 INTERNAL_API_TOKEN 的 Bearer 鉴权，不接受 MUTATION_API_TOKEN、ADMIN_API_TOKEN 或登录 JWT。返回数据库最近同步的回放 URL 字符串；不存在、空链接或星图 player 的 code 为空时返回 JSON null。不会向星图实时申请新链接，已同步链接仍受星图有效期限制。结果缓存最多 5 分钟，业务写工作流完成后共享失效。"
 )]
 async fn get_replay_url(
     path: ReplayPath,

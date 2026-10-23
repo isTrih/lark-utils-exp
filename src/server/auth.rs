@@ -62,6 +62,30 @@ const MUTATION_TOKEN_ENV: &str = "MUTATION_API_TOKEN";
 const ADMIN_TOKEN_ENV: &str = "ADMIN_API_TOKEN";
 const XINGTU_SESSION_UPLOAD_TOKEN_ENV: &str = "XINGTU_SESSION_UPLOAD_TOKEN";
 
+/// 仅接受内部只读 Token，不兼容管理员、登录或上传凭证。
+#[handler]
+pub async fn require_internal_api_token(
+    req: &mut Request,
+    depot: &mut Depot,
+    res: &mut Response,
+    ctrl: &mut FlowCtrl,
+) {
+    let expected = env::var("INTERNAL_API_TOKEN")
+        .ok()
+        .map(|value| value.trim().to_owned())
+        .filter(|value| !value.is_empty());
+    enforce_any_token(
+        req,
+        depot,
+        res,
+        ctrl,
+        &[expected.as_deref()],
+        "服务端未配置 INTERNAL_API_TOKEN",
+        "内部只读接口鉴权失败",
+    )
+    .await;
+}
+
 /// 内部写接口的简单 Bearer token 鉴权。
 ///
 /// 优先读取 `MUTATION_API_TOKEN`，未配置时兼容复用 `ADMIN_API_TOKEN`。

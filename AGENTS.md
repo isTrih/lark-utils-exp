@@ -72,6 +72,8 @@
 
 ## HTTP 与运行环境
 
+- 直播回放查询 `/api/v1/admin/live-sessions/{live_room_id}/replay-url` 仅接受 `INTERNAL_API_TOKEN`，虽然保留 `/admin` 路径，但属于内部只读查询；不要改回管理 Key 鉴权，也不能因此放宽其他管理接口权限。
+
 - 看板和业务查询默认要求飞书登录 JWT；默认环境应用登录拥有全项目权限，数据库中的非默认应用按 `xingtu_feishu_app_project_access` 实时限制可查看、可配置项目。`INTERNAL_API_TOKEN` 只能用于可信内部服务读取查询接口，不能获得管理权限；`MUTATION_API_TOKEN` 继续作为默认管理员兼容入口。
 - 临时项目 UID Token 的管理仅允许主应用真实登录用户，不接受固定运维 Token；有限有效期最长 180 天，也支持 `never_expires=true` 永久有效（到期时间为 SQL NULL），永久凭证仍可撤销。主应用可直接修改 UID 授权范围，无需撤销或轮换原 Token；后续请求实时读取最新范围，修改不得改变项目、到期时间或恢复已撤销凭证。临时凭证仅可读取专用 `/api/v1/temporary` 接口，SQL 必须同时限定签发的主项目和作者/主播 UID，过期或撤销后立即拒绝后续请求。直播分日数据按北京时间开播日汇总当前最新场次数据，不代表历史抓取快照。
 - 飞书 OAuth 登录只换取一次基础身份信息，服务端不保存 `user_access_token`；JWT 有效期 7 天且会话必须支持数据库撤销。`AUTH_REDIRECT_URIS` 使用完整地址精确白名单，禁止通配回调地址。

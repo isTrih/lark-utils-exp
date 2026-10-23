@@ -1043,12 +1043,13 @@ morning 待审核数量统计。不要把字符串 `"NULL"` 当作表 ID。
 
 ### `GET /api/v1/admin/live-sessions/{live_room_id}/replay-url`
 
-按直播场次 ID 查询数据库最近同步的回放链接。仅接受管理超级 Key：
-`Authorization: Bearer <MUTATION_API_TOKEN>`（兼容未配置该变量时的 `ADMIN_API_TOKEN`）；
-飞书登录 JWT、内部查询 Token、临时 Token 和登录态上传 Token 均不能代替管理 Key。
+按直播场次 ID 查询数据库最近同步的回放链接。自 3.9.1 起仅接受内部只读 Token：
+`Authorization: Bearer <INTERNAL_API_TOKEN>`；`MUTATION_API_TOKEN`、`ADMIN_API_TOKEN`、
+飞书登录 JWT、临时 Token 和登录态上传 Token 均不能代替内部只读 Token。未配置内部 Token
+时返回 503。接口路径保持不变，其他管理接口的权限不变。
 
 ```bash
-curl -H "Authorization: Bearer <管理Key>" \
+curl -H "Authorization: Bearer <INTERNAL_API_TOKEN>" \
   "https://api.example.com/api/v1/admin/live-sessions/001234/replay-url"
 ```
 

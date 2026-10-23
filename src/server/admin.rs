@@ -54,7 +54,6 @@ async fn admin_js(res: &mut Response) {
 pub fn routes() -> Router {
     Router::with_path("admin")
         .hoop(require_management_access)
-        .push(crate::server::live_replay::routes())
         .push(crate::server::audit_config::routes())
         .push(
             Router::with_path("periods/statuses")
