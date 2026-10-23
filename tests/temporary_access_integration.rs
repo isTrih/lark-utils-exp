@@ -1,6 +1,7 @@
 use chrono::{DateTime, Duration, NaiveDate, Utc};
 use futures::FutureExt;
 use lark_exp::server::error::ApiError;
+use lark_exp::server::live_replay::find_replay_url;
 use lark_exp::server::login::{AuthenticatedSession, ProjectPermission};
 use lark_exp::server::query::{
     OperationalContentQuery, PageQuery, list_live_sessions, list_live_sessions_v2,
@@ -386,6 +387,78 @@ async fn live_duration_contract(
             json!(samples[index].2)
         );
     }
+    Ok(())
+}
+
+async fn live_replay_contract(
+    pool: &PgPool,
+    primary: &PeriodFixture,
+    second: &PeriodFixture,
+) -> anyhow::Result<()> {
+    let room = "00001234567890123456789";
+    for (fixture, url, seen) in [
+        (
+            primary,
+            Some("https://www.xingtu.cn/player?code=older%2Bcode"),
+            "2026-10-10 10:00:00+08",
+        ),
+        (second, None, "2026-10-10 11:00:00+08"),
+    ] {
+        sqlx::query("INSERT INTO live_session (content_config_id, feishu_source_id, live_room_id, start_time, live_url, last_seen_at) VALUES ($1, $2, $3, TIMESTAMP '2026-10-10 10:00:00', $4, $5::text::timestamptz)")
+            .bind(fixture.live_config_id).bind(fixture.live_source_id).bind(room).bind(url).bind(seen).execute(pool).await?;
+    }
+    assert_eq!(find_replay_url(pool, "absent-room", None).await?, None);
+    assert_eq!(
+        find_replay_url(pool, room, None).await?,
+        None,
+        "最新记录为空，不应回退旧链接"
+    );
+    assert_eq!(
+        find_replay_url(pool, room, Some(primary.live_config_id))
+            .await?
+            .as_deref(),
+        Some("https://www.xingtu.cn/player?code=older%2Bcode")
+    );
+    sqlx::query("UPDATE live_session SET live_url = 'https://www.xingtu.cn/player?code=' WHERE content_config_id = $1 AND live_room_id = $2")
+        .bind(second.live_config_id).bind(room).execute(pool).await?;
+    assert_eq!(find_replay_url(pool, room, None).await?, None);
+    let latest = "https://www.xingtu.cn/player?code=new%2Bcode&signature=a%2Fb";
+    sqlx::query(
+        "UPDATE live_session SET live_url = $1 WHERE content_config_id = $2 AND live_room_id = $3",
+    )
+    .bind(latest)
+    .bind(second.live_config_id)
+    .bind(room)
+    .execute(pool)
+    .await?;
+    assert_eq!(
+        find_replay_url(pool, room, None).await?.as_deref(),
+        Some(latest)
+    );
+    let cache = lark_exp::server::cache::QueryCache::new(pool.clone());
+    let cached: Option<String> = cache
+        .get_or_try_insert("replay-regression".to_owned(), || {
+            find_replay_url(pool, room, None)
+        })
+        .await?;
+    assert_eq!(cached.as_deref(), Some(latest));
+    sqlx::query("UPDATE live_session SET live_url = NULL WHERE content_config_id = $1 AND live_room_id = $2")
+        .bind(second.live_config_id).bind(room).execute(pool).await?;
+    let cached: Option<String> = cache
+        .get_or_try_insert("replay-regression".to_owned(), || {
+            find_replay_url(pool, room, None)
+        })
+        .await?;
+    assert_eq!(cached.as_deref(), Some(latest));
+    cache.invalidate_all_shared().await?;
+    let refreshed: Option<String> = cache
+        .get_or_try_insert("replay-regression".to_owned(), || {
+            find_replay_url(pool, room, None)
+        })
+        .await?;
+    assert_eq!(refreshed, None);
+    let index: String = sqlx::query_scalar("SELECT indexdef FROM pg_indexes WHERE schemaname = current_schema() AND indexname = 'idx_live_session_room_latest'").fetch_one(pool).await?;
+    assert!(index.contains("live_room_id, last_seen_at DESC, content_config_id DESC"));
     Ok(())
 }
 
@@ -1151,6 +1224,7 @@ async fn contract(pool: &PgPool) -> anyhow::Result<()> {
     .await;
     expiry_contract(pool, &migrations, &main_user, project_id).await?;
     live_duration_contract(pool, project_id, &primary, &second, &other).await?;
+    live_replay_contract(pool, &primary, &second).await?;
     Ok(())
 }
 

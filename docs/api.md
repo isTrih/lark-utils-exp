@@ -1041,6 +1041,26 @@ morning 待审核数量统计。不要把字符串 `"NULL"` 当作表 ID。
 
 ## 查询接口
 
+### `GET /api/v1/admin/live-sessions/{live_room_id}/replay-url`
+
+按直播场次 ID 查询数据库最近同步的回放链接。仅接受管理超级 Key：
+`Authorization: Bearer <MUTATION_API_TOKEN>`（兼容未配置该变量时的 `ADMIN_API_TOKEN`）；
+飞书登录 JWT、内部查询 Token、临时 Token 和登录态上传 Token 均不能代替管理 Key。
+
+```bash
+curl -H "Authorization: Bearer <管理Key>" \
+  "https://api.example.com/api/v1/admin/live-sessions/001234/replay-url"
+```
+
+响应直接为 URL 字符串，例如 `"https://www.xingtu.cn/player?code=abc123"`；未找到、链接为空、
+链接无效或星图 `player?code=` 中 code 为空时，响应为 HTTP 200 和 JSON `null`，不是字符串
+`"NULL"`。ID 按字符串处理，保留前导零。
+
+可选 `?content_config_id=42` 只查指定内容配置。同一场次在多个配置中出现时，不传该参数
+默认取 `last_seen_at` 最新的一条（相同时按内容配置 ID 降序）；最新记录没有链接时不回退旧链接。
+结果最多缓存 5 分钟，业务写工作流后通过现有共享版本失效；本次未调整其他接口缓存。
+此接口不向星图重新申请链接，返回的已同步链接仍受星图有效期限制。
+
 新管理前端应优先使用统一分页接口：
 
 ```text
