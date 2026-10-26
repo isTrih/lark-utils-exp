@@ -1128,6 +1128,7 @@ async fn operational_reliability_database_contracts() -> anyhow::Result<()> {
         date_to: Some(date_to),
         limit: Some(50),
         offset: Some(0),
+        metrics_mode: None,
     };
     let analytics_summary = video_summary(&pool, analytics_query.clone()).await?;
     assert_eq!(analytics_summary.play_count, 250);

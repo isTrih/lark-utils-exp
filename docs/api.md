@@ -1457,7 +1457,20 @@ curl "https://api.example.com/api/v1/queries/v2/videos/label-summary?activity_pe
 
 ### `GET /api/v1/queries/videos/with-metrics`
 
-查询视频基础信息 + 每日线性指标。`metrics` 按 `stat_date` 升序返回，并包含按前一日快照计算的每日增量。手动登记视频完成同步后也会包含播放量指标；播放量字段缺失时为 `0`，有值时返回实际数值。尚未重新同步的历史手动视频仍会返回基础信息，此时 `metrics` 可能为空数组。
+查询视频基础信息 + 每日线性指标。`metrics` 按 `stat_date` 升序返回，并包含按上一条实际快照计算的增量。手动登记视频完成同步后也会包含播放量指标；播放量字段缺失时为 `0`，有值时返回实际数值。尚未重新同步的历史手动视频仍会返回基础信息，此时 `metrics` 可能为空数组。
+
+`metrics_mode` 可选值：
+
+- `history`（默认）：保留每日快照和增量；增量基线为上一条实际快照，可能跨缺日，也可能早于筛选范围。用于增长卡片、趋势图和同期增长对比。
+- `latest`：每个视频只返回筛选指标日期范围内最后一条快照，不计算增长，`play_increment`、`like_increment`、`comment_increment` 均为 JSON `null`。保留最新快照本身的 `null`，不以旧的非空值回补。用于视频表格、KOC 和当前累计量汇总，避免为这些场景翻页读取完整历史。
+
+两种模式使用相同的内容/作者/标签筛选、视频分页和排序；`date` 优先于 `date_from`/`date_to`，它们筛选的是指标日期，不是视频发布时间。完全无快照的视频仍返回 `metrics: []`；已有快照但范围内无快照的视频不返回。`latest_*_count` 始终取返回范围内最后一条快照，不能将不同日期的累计快照相加。
+
+只读取当前累计量的请求示例：
+
+```bash
+curl "https://api.example.com/api/v1/queries/videos/with-metrics?content_config_id=139&metrics_mode=latest&limit=500&offset=2000"
+```
 
 请求示例：
 
@@ -1503,6 +1516,8 @@ curl "https://api.example.com/api/v1/queries/videos/with-metrics?content_config_
 ### `GET /api/v1/queries/videos/summary`
 
 查询视频播放量、点赞量、评论量、稿件数量、作者数量汇总。播放/点赞/评论按每日增量口径汇总，避免区间内多天快照重复计算。
+
+本接口仍保留增长口径，`metrics_mode` 不改变该口径。当前累计量应读取 `with-metrics?metrics_mode=latest` 并按视频最后快照汇总；每日增量、增长榜和标签周报不能直接替换为当前累计量。
 
 请求示例：
 

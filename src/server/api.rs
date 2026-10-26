@@ -867,7 +867,11 @@ async fn list_live_sessions(
     Ok(Json(data))
 }
 
-#[endpoint(tags("analytics"), summary = "查询视频基础信息和线性每日指标")]
+#[endpoint(
+    tags("analytics"),
+    summary = "查询视频基础信息和指标",
+    description = "metrics_mode=history（默认）返回日期范围内每日快照及增长；metrics_mode=latest 仅返回范围内最后一条快照，三个增量字段为 null，适用于当前累计量表格和汇总。分页仍按视频进行，日期筛选针对指标日期。"
+)]
 async fn list_videos_with_metrics(
     filters: query::VideoAnalyticsQuery,
     depot: &mut Depot,

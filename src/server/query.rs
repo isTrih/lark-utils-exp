@@ -228,6 +228,17 @@ pub struct LiveSessionDto {
     pub last_seen_at: DateTime<Utc>,
 }
 
+/// 视频指标的读取方式。
+#[derive(Debug, Clone, Copy, Default, Deserialize, Serialize, PartialEq, Eq, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum VideoMetricsMode {
+    /// 每日快照和增长，兼容原有响应。
+    #[default]
+    History,
+    /// 只读筛选范围内最后一条快照，不计算增长。
+    Latest,
+}
+
 /// 视频分析查询参数。
 #[derive(Debug, Clone, Deserialize, Serialize, ToParameters, ToSchema)]
 #[salvo(parameters(default_parameter_in = Query))]
@@ -252,6 +263,8 @@ pub struct VideoAnalyticsQuery {
     pub limit: Option<i64>,
     /// 视频分页偏移量。
     pub offset: Option<i64>,
+    /// 仅 with-metrics 使用：history（默认）返回每日指标及增量；latest 只返回范围内最新快照，增量为 null。
+    pub metrics_mode: Option<VideoMetricsMode>,
 }
 
 impl VideoAnalyticsQuery {
@@ -941,39 +954,57 @@ pub async fn list_videos_with_metrics(
     pool: &PgPool,
     query: VideoAnalyticsQuery,
 ) -> anyhow::Result<Vec<VideoWithMetricsDto>> {
-    let rows = sqlx::query(
+    // 先用窄列确定本页视频，再读取指标。不能在分页前为所有视频排序并计算 LAG，
+    // 否则翻到下一页仍会反复处理整个配置的历史指标和 audit_extra。
+    let metric_join = match query.metrics_mode.unwrap_or_default() {
+        VideoMetricsMode::History => {
+            r#"
+            LEFT JOIN LATERAL (
+                SELECT m.*,
+                    CASE WHEN m.play_count IS NULL THEN NULL
+                        ELSE GREATEST(m.play_count - COALESCE(LAG(m.play_count) OVER snapshots, 0), 0)
+                    END AS play_increment,
+                    CASE WHEN m.like_count IS NULL THEN NULL
+                        ELSE GREATEST(m.like_count - COALESCE(LAG(m.like_count) OVER snapshots, 0), 0)
+                    END AS like_increment,
+                    CASE WHEN m.comment_count IS NULL THEN NULL
+                        ELSE GREATEST(m.comment_count - COALESCE(LAG(m.comment_count) OVER snapshots, 0), 0)
+                    END AS comment_increment
+                FROM video_daily_metric m
+                WHERE m.content_config_id = p.content_config_id AND m.video_id = p.video_id
+                    AND ($6::date IS NULL OR m.stat_date <= $6)
+                    AND ($6::date IS NOT NULL OR $8::date IS NULL OR m.stat_date <= $8)
+                WINDOW snapshots AS (ORDER BY m.stat_date)
+            ) m ON true
+        "#
+        }
+        VideoMetricsMode::Latest => {
+            r#"
+            LEFT JOIN LATERAL (
+                SELECT m.*, NULL::bigint AS play_increment,
+                    NULL::bigint AS like_increment, NULL::bigint AS comment_increment
+                FROM video_daily_metric m
+                WHERE m.content_config_id = p.content_config_id AND m.video_id = p.video_id
+                    AND (
+                        ($6::date IS NOT NULL AND m.stat_date = $6)
+                        OR ($6::date IS NULL
+                            AND ($7::date IS NULL OR m.stat_date >= $7)
+                            AND ($8::date IS NULL OR m.stat_date <= $8))
+                    )
+                ORDER BY m.stat_date DESC
+                LIMIT 1
+            ) m ON true
+        "#
+        }
+    };
+    let sql = format!(
         r#"
-        WITH series AS (
+        WITH paged_videos AS MATERIALIZED (
             SELECT
                 vc.content_config_id,
                 vc.video_id,
-                vc.publish_time,
-                vc.author_name,
-                vc.author_uid,
-                vc.title,
-                vc.audit_result,
-                vc.label,
-                vc.audit_extra,
-                m.stat_date,
-                m.play_count,
-                m.valid_play_count,
-                m.like_count,
-                m.comment_count,
-                m.share_count,
-                m.is_daily_final,
-                m.imported_at,
-                LAG(m.play_count) OVER (
-                    PARTITION BY m.content_config_id, m.video_id
-                    ORDER BY m.stat_date
-                ) AS prev_play_count,
-                LAG(m.like_count) OVER (
-                    PARTITION BY m.content_config_id, m.video_id
-                    ORDER BY m.stat_date
-                ) AS prev_like_count,
-                LAG(m.comment_count) OVER (
-                    PARTITION BY m.content_config_id, m.video_id
-                    ORDER BY m.stat_date
-                ) AS prev_comment_count
+                MAX(m.stat_date) AS latest_stat_date,
+                MAX(m.imported_at) AS latest_imported_at
             FROM video_content vc
             LEFT JOIN video_daily_metric m
                 ON m.content_config_id = vc.content_config_id
@@ -984,74 +1015,61 @@ pub async fn list_videos_with_metrics(
                 AND ($3::text IS NULL OR vc.author_uid = $3)
                 AND ($4::text IS NULL OR vc.author_name ILIKE '%' || $4 || '%')
                 AND ($5::text IS NULL OR lower(NULLIF(btrim(vc.label), '')) = lower($5))
-        ),
-        filtered AS (
-            SELECT
-                *,
-                CASE
-                    WHEN play_count IS NULL THEN NULL
-                    ELSE GREATEST(play_count - COALESCE(prev_play_count, 0), 0)
-                END AS play_increment,
-                CASE
-                    WHEN like_count IS NULL THEN NULL
-                    ELSE GREATEST(like_count - COALESCE(prev_like_count, 0), 0)
-                END AS like_increment,
-                CASE
-                    WHEN comment_count IS NULL THEN NULL
-                    ELSE GREATEST(comment_count - COALESCE(prev_comment_count, 0), 0)
-                END AS comment_increment
-            FROM series
-            WHERE
-                stat_date IS NULL
-                OR (
-                    ($6::date IS NOT NULL AND stat_date = $6)
+                AND (
+                    m.stat_date IS NULL
                     OR (
-                        $6::date IS NULL
-                        AND ($7::date IS NULL OR stat_date >= $7)
-                        AND ($8::date IS NULL OR stat_date <= $8)
+                        ($6::date IS NOT NULL AND m.stat_date = $6)
+                        OR ($6::date IS NULL
+                            AND ($7::date IS NULL OR m.stat_date >= $7)
+                            AND ($8::date IS NULL OR m.stat_date <= $8))
                     )
                 )
-        ),
-        paged_videos AS (
-            SELECT
-                content_config_id,
-                video_id,
-                MAX(stat_date) AS latest_stat_date,
-                MAX(imported_at) AS latest_imported_at
-            FROM filtered
-            GROUP BY content_config_id, video_id
+            GROUP BY vc.content_config_id, vc.video_id
             ORDER BY
                 latest_stat_date DESC NULLS LAST,
                 latest_imported_at DESC NULLS LAST,
-                content_config_id,
-                video_id
+                vc.content_config_id,
+                vc.video_id
             LIMIT $9 OFFSET $10
         )
-        SELECT f.*
-        FROM filtered f
-        JOIN paged_videos p
-            ON p.content_config_id = f.content_config_id
-            AND p.video_id = f.video_id
+        SELECT vc.content_config_id, vc.video_id, vc.publish_time, vc.author_name,
+            vc.author_uid, vc.title, vc.audit_result, vc.label, vc.audit_extra,
+            m.stat_date, m.play_count, m.valid_play_count, m.like_count,
+            m.comment_count, m.share_count, m.is_daily_final, m.imported_at,
+            m.play_increment, m.like_increment, m.comment_increment
+        FROM paged_videos p
+        JOIN video_content vc
+            ON vc.content_config_id = p.content_config_id AND vc.video_id = p.video_id
+        {metric_join}
+        WHERE m.stat_date IS NULL OR (
+            ($6::date IS NOT NULL AND m.stat_date = $6)
+            OR ($6::date IS NULL
+                AND ($7::date IS NULL OR m.stat_date >= $7)
+                AND ($8::date IS NULL OR m.stat_date <= $8))
+        )
         ORDER BY
             p.latest_stat_date DESC NULLS LAST,
             p.latest_imported_at DESC NULLS LAST,
-            f.content_config_id,
-            f.video_id,
-            f.stat_date NULLS LAST
-        "#,
-    )
-    .bind(query.content_config_id)
-    .bind(trim_optional_string(query.video_id.as_deref()))
-    .bind(trim_optional_string(query.author_uid.as_deref()))
-    .bind(trim_optional_string(query.author_name.as_deref()))
-    .bind(trim_optional_string(query.label.as_deref()))
-    .bind(query.date)
-    .bind(query.date_from)
-    .bind(query.date_to)
-    .bind(query.limit())
-    .bind(query.offset())
-    .fetch_all(pool)
-    .await?;
+            vc.content_config_id,
+            vc.video_id,
+            m.stat_date NULLS LAST
+        "#
+    );
+    let rows = sqlx::query(&sql)
+        // 可选过滤条件的选择性差异很大，避免长期复用忽略配置/日期选择性的 generic plan。
+        .persistent(false)
+        .bind(query.content_config_id)
+        .bind(trim_optional_string(query.video_id.as_deref()))
+        .bind(trim_optional_string(query.author_uid.as_deref()))
+        .bind(trim_optional_string(query.author_name.as_deref()))
+        .bind(trim_optional_string(query.label.as_deref()))
+        .bind(query.date)
+        .bind(query.date_from)
+        .bind(query.date_to)
+        .bind(query.limit())
+        .bind(query.offset())
+        .fetch_all(pool)
+        .await?;
 
     let mut videos = Vec::<VideoWithMetricsDto>::new();
     let mut positions = BTreeMap::<(i64, String), usize>::new();
@@ -1874,6 +1892,46 @@ fn beijing_report_range(date_from: NaiveDate, date_to: NaiveDate) -> BeijingRepo
 #[cfg(test)]
 mod pagination_tests {
     use super::*;
+
+    #[tokio::test]
+    async fn video_metrics_mode_is_extracted_from_http_query() {
+        for (parameter, expected) in [
+            ("", VideoMetricsMode::History),
+            ("&metrics_mode=history", VideoMetricsMode::History),
+            ("&metrics_mode=latest", VideoMetricsMode::Latest),
+        ] {
+            let mut request = salvo::Request::new();
+            *request.uri_mut() = format!(
+                "http://localhost/api/v1/queries/videos/with-metrics?content_config_id=139{parameter}"
+            )
+            .parse()
+            .unwrap();
+            let filters = request
+                .extract::<VideoAnalyticsQuery>(&mut salvo::Depot::new())
+                .await
+                .unwrap();
+            assert_eq!(filters.content_config_id, Some(139));
+            assert_eq!(filters.metrics_mode.unwrap_or_default(), expected);
+        }
+        let mut request = salvo::Request::new();
+        *request.uri_mut() = "http://localhost/?metrics_mode=invalid".parse().unwrap();
+        assert!(
+            request
+                .extract::<VideoAnalyticsQuery>(&mut salvo::Depot::new())
+                .await
+                .is_err()
+        );
+        let document =
+            salvo::oapi::OpenApi::new("test", "test").merge_router(&crate::server::api::routes());
+        let document = serde_json::to_value(document).unwrap();
+        let parameters =
+            document["paths"]["/api/v1/queries/videos/with-metrics"]["get"]["parameters"]
+                .as_array()
+                .unwrap();
+        assert!(parameters.iter().any(|parameter| {
+            parameter["name"] == "metrics_mode" && parameter["required"] == false
+        }));
+    }
 
     #[test]
     fn cursor_round_trip_and_validation_are_stable() {
