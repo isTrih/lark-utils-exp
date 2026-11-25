@@ -3,6 +3,7 @@ pub mod admin_sheet;
 pub mod api;
 pub mod audit_config;
 pub mod audit_extra_query;
+pub mod audit_lookup;
 pub mod auth;
 pub mod cache;
 pub mod data_protection;

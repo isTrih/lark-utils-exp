@@ -1601,6 +1601,30 @@ curl "https://api.example.com/api/v1/queries/videos/top-growth?content_config_id
 ]
 ```
 
+## 按作品 ID 查询审核信息
+
+两个接口均使用 `Authorization: Bearer <INTERNAL_API_TOKEN>`。
+
+```http
+GET /api/v1/queries/audit-results?video_id=00123
+GET /api/v1/queries/audit-results?live_room_id=00456
+```
+
+单条查询在 `video_id`（视频稿件 ID）和 `live_room_id`（直播场次 ID）中选择一个。
+
+```http
+POST /api/v1/queries/audit-results/batch
+Content-Type: application/json
+
+{"video_ids":["00123","00124"],"live_room_ids":["00456"],"limit":500}
+```
+
+Batch 支持单种或混合 ID，至少传一个。ID 按字符串精确匹配，保留前导零，首尾空格会清理，同类型重复 ID 会去重。每个 ID 最长 256 字节。接口不设 ID 数量上限，服务端每批最多查询 100 个 ID。JSON 请求体上限为 1 MiB。
+
+两个接口均返回 `{data, meta}`。`data` 中每条记录包含 `content_type`、`video_id` 或 `live_room_id`、`project_id`、`activity_period_id`、`content_config_id`、`audit_result`、`label` 和 `audit_extra`。审核结果或标签缺失时为 `null`，扩展 JSON 移除顶层 `key`。相同 ID 在不同期次或项目命中时，返回每条记录及其归属。无匹配时 `data` 为空。
+
+`limit` 默认 50，范围 1..500，`offset` 默认 0。分页作用于全部命中记录，先按类型（直播在前），再按 ID 和内容配置 ID 排序。取下一页时保留原 ID 参数或数组，把 `meta.next_offset` 传为 `offset`。
+
 ## audit_extra 扩展查询
 
 ### `POST /api/v1/queries/v2/audit-extra/search`

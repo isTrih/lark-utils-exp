@@ -67,6 +67,7 @@ pub fn routes() -> Router {
         .push(crate::server::login::routes())
         .push(crate::server::temporary_access::routes())
         .push(crate::server::live_replay::routes())
+        .push(crate::server::audit_lookup::routes())
         .push(crate::server::admin::routes())
         .push(
             Router::with_path("projects/{activity_period_id}/report/send")
@@ -1319,6 +1320,8 @@ mod tests {
             "api/v1/queries/v2/audit-extra/search",
             "api/v1/queries/v2/audit-extra/live-pv/weighted-acu-below",
             "api/v1/queries/v2/audit-extra/video-play/author-total-below",
+            "api/v1/queries/audit-results",
+            "api/v1/queries/audit-results/batch",
             "api/v1/queries/projects/{project_id}/workflows/today",
             "api/v1/queries/projects/{project_id}/workflows/latest",
         ] {

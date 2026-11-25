@@ -152,6 +152,7 @@ async fn contracts(
             .status(),
         200
     );
+    audit_lookup_contract(&client, &base, pool, &jwt).await?;
     drop(child);
     let (_child, base) = server(database, directory, false).await?;
     assert_eq!(
@@ -165,6 +166,163 @@ async fn contracts(
             .status(),
         503
     );
+    Ok(())
+}
+
+async fn audit_lookup_contract(
+    client: &reqwest::Client,
+    base: &str,
+    pool: &sqlx::PgPool,
+    jwt: &str,
+) -> anyhow::Result<()> {
+    let lookup = format!("{base}/api/v1/queries/audit-results");
+    let batch = format!("{lookup}/batch");
+    for token in [MUTATION, jwt, "tmp_test"] {
+        assert_eq!(
+            client
+                .get(&lookup)
+                .bearer_auth(token)
+                .send()
+                .await?
+                .status(),
+            401
+        );
+        assert_eq!(
+            client
+                .post(&batch)
+                .bearer_auth(token)
+                .send()
+                .await?
+                .status(),
+            401
+        );
+    }
+    for query in ["", "?video_id=00123&live_room_id=00123", "?video_id=%20"] {
+        assert_eq!(
+            client
+                .get(format!("{lookup}{query}"))
+                .bearer_auth(INTERNAL)
+                .send()
+                .await?
+                .status(),
+            400
+        );
+    }
+    assert_eq!(
+        client
+            .post(&batch)
+            .bearer_auth(INTERNAL)
+            .json(&json!({}))
+            .send()
+            .await?
+            .status(),
+        400
+    );
+
+    let video_config: i64 = sqlx::query_scalar(
+        r#"WITH project AS (
+            INSERT INTO xingtu_project (project_key, display_name, notification_receive_id)
+            VALUES ('lookup-project', '查询测试', 'lookup-chat') RETURNING project_id
+        ), account AS (
+            INSERT INTO xingtu_project_account (xingtu_account_id, project_id, is_default)
+            SELECT 'lookup-account', project_id, true FROM project RETURNING project_id, xingtu_account_id
+        ), period AS (
+            INSERT INTO xingtu_activity_period (project_id, xingtu_account_id, period, task_month, bitable_url)
+            SELECT project_id, xingtu_account_id, '查询测试', DATE '2026-10-01', 'https://example.test/base'
+            FROM account RETURNING activity_period_id
+        )
+        INSERT INTO xingtu_activity_content_config (activity_period_id, content_type, xingtu_task_id, main_table_id)
+        SELECT activity_period_id, 'video', 'lookup-video', 'test-table' FROM period
+        RETURNING content_config_id"#,
+    )
+    .fetch_one(pool)
+    .await?;
+    sqlx::query(
+        r#"INSERT INTO video_content (content_config_id, video_id, publish_time, audit_result, label, audit_extra)
+           SELECT $1, lpad(n::text, 5, '0'), TIMESTAMP '2026-10-01 10:00:00',
+                  '审核通过', '精品', '{"key":"test-secret","额外":true,"nested":{"key":1}}'::jsonb
+           FROM generate_series(1, 105) n"#,
+    )
+    .bind(video_config)
+    .execute(pool)
+    .await?;
+    sqlx::query(
+        r#"WITH config AS (
+            INSERT INTO xingtu_activity_content_config (activity_period_id, content_type, xingtu_task_id, main_table_id)
+            SELECT activity_period_id, 'live', 'lookup-live', 'test-table'
+            FROM xingtu_activity_content_config WHERE content_config_id = $1 RETURNING content_config_id
+        ), source AS (
+            INSERT INTO xingtu_feishu_source (content_config_id, content_type, feishu_sheet_url, trigger_type, stat_date)
+            SELECT content_config_id, 'live', 'https://example.test/live', 'manual', DATE '2026-10-01'
+            FROM config RETURNING content_config_id, feishu_source_id
+        )
+        INSERT INTO live_session (content_config_id, feishu_source_id, live_room_id, start_time, audit_result, audit_extra)
+        SELECT content_config_id, feishu_source_id, '00001', TIMESTAMP '2026-10-01 11:00:00',
+               '不通过', '{"key":"test-secret","理由":"待补充"}'::jsonb FROM source"#,
+    )
+    .bind(video_config)
+    .execute(pool)
+    .await?;
+    let video: serde_json::Value = client
+        .get(&lookup)
+        .query(&[("video_id", "00001")])
+        .bearer_auth(INTERNAL)
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    assert_eq!(video["meta"]["total"], 1);
+    assert_eq!(video["data"][0]["video_id"], "00001");
+    assert_eq!(video["data"][0]["audit_result"], "审核通过");
+    assert_eq!(video["data"][0]["label"], "精品");
+    assert_eq!(
+        video["data"][0]["audit_extra"],
+        json!({"额外":true,"nested":{"key":1}})
+    );
+    let live: serde_json::Value = client
+        .get(&lookup)
+        .query(&[("live_room_id", "00001")])
+        .bearer_auth(INTERNAL)
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    assert_eq!(live["meta"]["total"], 1);
+    assert_eq!(live["data"][0]["live_room_id"], "00001");
+    assert_eq!(live["data"][0]["audit_result"], "不通过");
+    assert!(live["data"][0]["label"].is_null());
+    assert_eq!(live["data"][0]["audit_extra"], json!({"理由":"待补充"}));
+    let mut ids: Vec<_> = (1..=105).rev().map(|n| format!("{n:05}")).collect();
+    ids.extend([" 00001 ".to_owned(), "unknown".to_owned()]);
+    let mut body = json!({"video_ids":ids,"live_room_ids":["00001"],"limit":3,"offset":99});
+    let page: serde_json::Value = client
+        .post(&batch)
+        .bearer_auth(INTERNAL)
+        .json(&body)
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    assert_eq!(page["meta"]["total"], 106);
+    assert_eq!(page["meta"]["next_offset"], 102);
+    assert_eq!(page["data"][0]["video_id"], "00099");
+    assert_eq!(page["data"][1]["video_id"], "00100");
+    assert_eq!(page["data"][2]["video_id"], "00101");
+    body["offset"] = json!(0);
+    let first: serde_json::Value = client
+        .post(&batch)
+        .bearer_auth(INTERNAL)
+        .json(&body)
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    assert_eq!(first["data"][0], live["data"][0]);
+    assert_eq!(first["data"][1], video["data"][0]);
     Ok(())
 }
 
