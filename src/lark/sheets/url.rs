@@ -164,7 +164,8 @@ pub fn get_spreadsheet_token(input: &str) -> anyhow::Result<String> {
         _ => anyhow::bail!("URL 协议必须是 http 或 https"),
     }
 
-    if segments[0].is_empty() {
+    if segments.first().is_none_or(|s| s.is_empty()) || segments.get(1).is_none_or(|s| s.is_empty())
+    {
         anyhow::bail!("飞书表格链接缺少表格 token");
     }
 

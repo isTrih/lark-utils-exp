@@ -38,6 +38,8 @@ pub struct ActivityConfig {
     pub bitable_url: String,
     #[serde(default)]
     pub cpm_table_id: Option<String>,
+    pub settlement_table_id: Option<String>,
+    pub special_handling_table_id: Option<String>,
     #[serde(default = "default_true")]
     pub need_trace: bool,
     #[serde(default)]
@@ -1021,7 +1023,7 @@ impl XingtuActivityConfigRepository {
                 morning_review_enabled,
                 periodic_sync_enabled,
                 tracking_start_date,
-                tracking_end_date
+                tracking_end_date, settlement_table_id, special_handling_table_id
             )
             VALUES (
                 $1,
@@ -1035,7 +1037,7 @@ impl XingtuActivityConfigRepository {
                 $9,
                 $10,
                 $11,
-                $12
+                $12, $13, $14
             )
             ON CONFLICT (project_id, period)
             DO UPDATE SET
@@ -1044,6 +1046,8 @@ impl XingtuActivityConfigRepository {
                 task_month = EXCLUDED.task_month,
                 bitable_url = EXCLUDED.bitable_url,
                 cpm_table_id = EXCLUDED.cpm_table_id,
+                settlement_table_id = EXCLUDED.settlement_table_id,
+                special_handling_table_id = EXCLUDED.special_handling_table_id,
                 need_trace = EXCLUDED.need_trace,
                 morning_review_enabled = EXCLUDED.morning_review_enabled,
                 periodic_sync_enabled = EXCLUDED.periodic_sync_enabled,
@@ -1064,6 +1068,8 @@ impl XingtuActivityConfigRepository {
         .bind(config.workflows.periodic_sync_enabled)
         .bind(config.tracking_start_date)
         .bind(config.tracking_end_date)
+        .bind(trim_optional(config.settlement_table_id.as_deref()))
+        .bind(trim_optional(config.special_handling_table_id.as_deref()))
         .fetch_one(&mut **tx)
         .await
         .context("写入活动期次失败")?;

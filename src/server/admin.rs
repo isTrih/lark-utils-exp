@@ -669,6 +669,8 @@ struct UpsertProjectPeriodRequest {
     task_month: NaiveDate,
     bitable_url: String,
     cpm_table_id: Option<String>,
+    settlement_table_id: Option<String>,
+    special_handling_table_id: Option<String>,
     #[serde(default = "default_true")]
     need_trace: bool,
     tracking_start_date: Option<NaiveDate>,
@@ -742,6 +744,8 @@ pub struct ActivityAdminDto {
     pub task_month: NaiveDate,
     pub bitable_url: String,
     pub cpm_table_id: Option<String>,
+    pub settlement_table_id: Option<String>,
+    pub special_handling_table_id: Option<String>,
     pub need_trace: bool,
     pub morning_review_enabled: bool,
     pub periodic_sync_enabled: bool,
@@ -1833,7 +1837,8 @@ async fn save_project_period(
             UPDATE xingtu_activity_period SET period=$3, period_code=$4, xingtu_account_id=$5,
                 task_month=$6, bitable_url=$7, cpm_table_id=$8, need_trace=$9,
                 morning_review_enabled=$10, periodic_sync_enabled=$11,
-                tracking_start_date=$12, tracking_end_date=$13, is_active=$14, remark=$15
+                tracking_start_date=$12, tracking_end_date=$13, is_active=$14, remark=$15,
+                settlement_table_id=$16, special_handling_table_id=$17
             WHERE project_id=$1 AND activity_period_id=$2 RETURNING activity_period_id
             "#,
         )
@@ -1852,6 +1857,8 @@ async fn save_project_period(
         .bind(body.tracking_end_date)
         .bind(body.is_active)
         .bind(trimmed_optional(body.remark.clone()))
+        .bind(trimmed_optional(body.settlement_table_id.clone()))
+        .bind(trimmed_optional(body.special_handling_table_id.clone()))
         .fetch_optional(&mut *tx)
         .await?
         .ok_or_else(|| ApiError::not_found("该项目下不存在指定期次"))?
@@ -1861,8 +1868,9 @@ async fn save_project_period(
             INSERT INTO xingtu_activity_period (
                 project_id, period, period_code, xingtu_account_id, task_month, bitable_url,
                 cpm_table_id, need_trace, morning_review_enabled, periodic_sync_enabled,
-                tracking_start_date, tracking_end_date, is_active, remark
-            ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14)
+                tracking_start_date, tracking_end_date, is_active, remark,
+                settlement_table_id, special_handling_table_id
+            ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16)
             RETURNING activity_period_id
             "#,
         )
@@ -1880,6 +1888,8 @@ async fn save_project_period(
         .bind(body.tracking_end_date)
         .bind(body.is_active)
         .bind(trimmed_optional(body.remark.clone()))
+        .bind(trimmed_optional(body.settlement_table_id.clone()))
+        .bind(trimmed_optional(body.special_handling_table_id.clone()))
         .fetch_one(&mut *tx)
         .await?
     };
@@ -3132,6 +3142,8 @@ fn activity_columns_sql() -> &'static str {
         period.task_month,
         period.bitable_url,
         period.cpm_table_id,
+        period.settlement_table_id,
+        period.special_handling_table_id,
         period.need_trace,
         period.morning_review_enabled,
         period.periodic_sync_enabled,
@@ -3170,6 +3182,8 @@ fn activity_from_row(row: PgRow) -> Result<ActivityAdminDto, sqlx::Error> {
         task_month: row.try_get("task_month")?,
         bitable_url: row.try_get("bitable_url")?,
         cpm_table_id: row.try_get("cpm_table_id")?,
+        settlement_table_id: row.try_get("settlement_table_id")?,
+        special_handling_table_id: row.try_get("special_handling_table_id")?,
         need_trace: row.try_get("need_trace")?,
         morning_review_enabled: row.try_get("morning_review_enabled")?,
         periodic_sync_enabled: row.try_get("periodic_sync_enabled")?,

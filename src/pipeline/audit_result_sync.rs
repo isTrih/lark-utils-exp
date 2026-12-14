@@ -164,7 +164,7 @@ fn collect_audit_extra(fields: &Map<String, Value>) -> anyhow::Result<Value> {
     Ok(Value::Object(audit_extra))
 }
 
-fn normalize_audit_extra_value(value: &Value) -> Value {
+pub(crate) fn normalize_audit_extra_value(value: &Value) -> Value {
     match value {
         Value::Object(object)
             if object.get("type").is_some_and(Value::is_number) && object.contains_key("value") =>

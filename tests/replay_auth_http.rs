@@ -37,6 +37,7 @@ async fn server(
         .env("PATH", std::env::var_os("PATH").unwrap_or_default())
         .env("DATABASE_URL", database)
         .env("SERVER_BIND_ADDR", address.to_string())
+        .env("CORS_DOMAIN", "dashboard.example.test")
         .env("LARK_APP_ID", "http-test-app")
         .env("LARK_APP_SECRET", "http-test-secret")
         .env(
@@ -221,14 +222,14 @@ async fn audit_lookup_contract(
 
     let video_config: i64 = sqlx::query_scalar(
         r#"WITH project AS (
-            INSERT INTO xingtu_project (project_key, display_name, notification_receive_id)
-            VALUES ('lookup-project', '查询测试', 'lookup-chat') RETURNING project_id
+            INSERT INTO xingtu_project (project_id, project_key, display_name, notification_receive_id)
+            VALUES (2, 'lookup-project', '查询测试', 'lookup-chat') RETURNING project_id
         ), account AS (
             INSERT INTO xingtu_project_account (xingtu_account_id, project_id, is_default)
             SELECT 'lookup-account', project_id, true FROM project RETURNING project_id, xingtu_account_id
         ), period AS (
-            INSERT INTO xingtu_activity_period (project_id, xingtu_account_id, period, task_month, bitable_url)
-            SELECT project_id, xingtu_account_id, '查询测试', DATE '2026-10-01', 'https://example.test/base'
+            INSERT INTO xingtu_activity_period (activity_period_id, project_id, xingtu_account_id, period, task_month, bitable_url)
+            SELECT 67, project_id, xingtu_account_id, '查询测试', DATE '2026-10-01', 'https://example.test/base'
             FROM account RETURNING activity_period_id
         )
         INSERT INTO xingtu_activity_content_config (activity_period_id, content_type, xingtu_task_id, main_table_id)
@@ -240,7 +241,7 @@ async fn audit_lookup_contract(
     sqlx::query(
         r#"INSERT INTO video_content (content_config_id, video_id, publish_time, audit_result, label, audit_extra)
            SELECT $1, lpad(n::text, 5, '0'), TIMESTAMP '2026-10-01 10:00:00',
-                  '审核通过', '精品', '{"key":"test-secret","额外":true,"nested":{"key":1}}'::jsonb
+                  '审核通过', '精品', '{"key":"00123","额外":true,"nested":{"key":1}}'::jsonb
            FROM generate_series(1, 105) n"#,
     )
     .bind(video_config)
@@ -258,7 +259,7 @@ async fn audit_lookup_contract(
         )
         INSERT INTO live_session (content_config_id, feishu_source_id, live_room_id, start_time, audit_result, audit_extra)
         SELECT content_config_id, feishu_source_id, '00001', TIMESTAMP '2026-10-01 11:00:00',
-               '不通过', '{"key":"test-secret","理由":"待补充"}'::jsonb FROM source"#,
+               '不通过', '{"key":"00123","理由":"待补充"}'::jsonb FROM source"#,
     )
     .bind(video_config)
     .execute(pool)
@@ -323,6 +324,215 @@ async fn audit_lookup_contract(
         .await?;
     assert_eq!(first["data"][0], live["data"][0]);
     assert_eq!(first["data"][1], video["data"][0]);
+    period_key_contract(client, base, pool, video_config).await?;
+    Ok(())
+}
+
+async fn period_key_contract(
+    client: &reqwest::Client,
+    base: &str,
+    pool: &sqlx::PgPool,
+    video_config: i64,
+) -> anyhow::Result<()> {
+    let period: i64 = sqlx::query_scalar(
+        "SELECT activity_period_id FROM xingtu_activity_content_config WHERE content_config_id=$1",
+    )
+    .bind(video_config)
+    .fetch_one(pool)
+    .await?;
+    let other: i64 = sqlx::query_scalar(
+        "INSERT INTO xingtu_activity_period (project_id,xingtu_account_id,period,task_month,bitable_url)
+         SELECT project_id,xingtu_account_id,'另一期',DATE '2026-11-01',bitable_url
+         FROM xingtu_activity_period WHERE activity_period_id=$1 RETURNING activity_period_id"
+    ).bind(period).fetch_one(pool).await?;
+    sqlx::query(
+        r#"INSERT INTO koc_settlement VALUES
+           ($1, '001', '00123', '{"<x>备注":"hidden","明细":[{"<成本>":42,"金额":10}]}'),
+           ($1, '002', '00123', '{}'), ($1, '001', 'other', '{"other":true}'),
+           ($2, '001', '00123', '{"other":true}')"#,
+    )
+    .bind(period)
+    .bind(other)
+    .execute(pool)
+    .await?;
+    sqlx::query("INSERT INTO koc_special_handling VALUES ($1,'001','00123','{}')")
+        .bind(period)
+        .execute(pool)
+        .await?;
+    let body = json!({
+        "project_id": 2,
+        "activity_period_id": 67,
+        "conditions": {"key":"00123"},
+        "limit":500,
+        "offset":0
+    });
+    let origin = "https://dashboard.example.test";
+    let koc = format!("{base}/api/v1/queries/v2/koc/search");
+    let audit = format!("{base}/api/v1/queries/v2/audit-extra/search");
+    for path in [&koc, &audit] {
+        let preflight = client
+            .request(reqwest::Method::OPTIONS, path)
+            .header("Origin", origin)
+            .header("Access-Control-Request-Method", "POST")
+            .header("Access-Control-Request-Headers", "content-type")
+            .send()
+            .await?;
+        assert_eq!(preflight.headers()["access-control-allow-origin"], origin);
+        let response = client
+            .post(path)
+            .header("Origin", origin)
+            .json(&body)
+            .send()
+            .await?
+            .error_for_status()?;
+        assert_eq!(response.headers()["access-control-allow-origin"], origin);
+        assert_eq!(response.headers()["cache-control"], "no-store");
+        let data: serde_json::Value = response.json().await?;
+        assert!(!data.to_string().contains(r#""00123""#));
+        let short: serde_json::Value = client
+            .post(path)
+            .json(&json!({
+                "activity_period_id":period,"key":"00123","limit":1,"offset":1
+            }))
+            .send()
+            .await?
+            .error_for_status()?
+            .json()
+            .await?;
+        let mut wrong_scope = body.clone();
+        wrong_scope["project_id"] = json!(3);
+        let wrong: serde_json::Value = client
+            .post(path)
+            .json(&wrong_scope)
+            .send()
+            .await?
+            .json()
+            .await?;
+        assert!(wrong.get("scope").is_none());
+        assert!(
+            wrong
+                .get("settlements")
+                .is_none_or(|rows| rows == &json!([]))
+        );
+        if path == &koc {
+            assert_eq!(
+                short["settlements"],
+                json!([{"koc_uid":"002","content":{}}])
+            );
+            assert_eq!(
+                data["settlements"],
+                json!([
+                    {"koc_uid":"001","content":{"明细":[{"金额":10}]}},
+                    {"koc_uid":"002","content":{}}
+                ])
+            );
+            assert_eq!(
+                data["special_handlings"],
+                json!([{"koc_uid":"001","content":{}}])
+            );
+        } else {
+            assert_eq!(short["videos"]["data"].as_array().unwrap().len(), 1);
+            assert_eq!(data["videos"]["data"].as_array().unwrap().len(), 105);
+            assert_eq!(data["summary"]["video_count"], 105);
+            assert_eq!(data["summary"]["live_session_count"], 1);
+        }
+        assert!(
+            !client
+                .post(path)
+                .json(&json!({"activity_period_id":period,"key":" "}))
+                .send()
+                .await?
+                .status()
+                .is_success()
+        );
+    }
+    for conditions in [
+        json!({"额外":true}),
+        json!({"key":null}),
+        json!({"key":{}}),
+        json!({"key":"00123","额外":true}),
+    ] {
+        assert_eq!(
+            client
+                .post(&audit)
+                .json(&json!({"activity_period_id":period,"conditions":conditions}))
+                .send()
+                .await?
+                .status(),
+            401
+        );
+    }
+    let mut scoped = body.clone();
+    scoped["conditions"]["额外"] = json!(true);
+    let filtered: serde_json::Value = client
+        .post(&audit)
+        .bearer_auth(INTERNAL)
+        .json(&scoped)
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    assert_eq!(filtered["summary"]["video_count"], 105);
+    assert_eq!(filtered["summary"]["live_session_count"], 0);
+    let miss = client
+        .post(&audit)
+        .json(&json!({"activity_period_id":period,"key":"wrong"}))
+        .send()
+        .await?;
+    assert_eq!(miss.status(), 404);
+    assert!(!miss.text().await?.contains("lookup-project"));
+    for name in ["settlement", "special-handling"] {
+        let path = format!("{base}/api/v1/workflows/{name}/sync");
+        let request = || {
+            client
+                .post(&path)
+                .json(&json!({"activity_period_id":period}))
+        };
+        assert_eq!(request().send().await?.status(), 401);
+        assert_eq!(request().bearer_auth(INTERNAL).send().await?.status(), 401);
+        assert_eq!(request().bearer_auth(MUTATION).send().await?.status(), 400);
+    }
+    sqlx::query("UPDATE xingtu_activity_period SET settlement_table_id='new-table' WHERE activity_period_id=$1")
+        .bind(period).execute(pool).await?;
+    let updated: serde_json::Value = client.post(&koc).json(&body).send().await?.json().await?;
+    assert_eq!(updated["settlements"], json!([]));
+    assert_eq!(updated["special_handlings"].as_array().unwrap().len(), 1);
+    let periods = format!("{base}/api/v1/admin/projects/2/periods");
+    let mut payload = json!({
+        "period":"结算测试","task_month":"2026-12-01","bitable_url":"https://example.test/base/app",
+        "settlement_table_id":"tblPay","special_handling_table_id":"tblOther",
+        "contents":[{"content_type":"video","xingtu_task":{"task_id":"period-test"},
+                     "tables":{"main_table_id":"tblMain"}}]
+    });
+    let created: serde_json::Value = client
+        .post(&periods)
+        .bearer_auth(MUTATION)
+        .json(&payload)
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    assert_eq!(created["activity"]["settlement_table_id"], "tblPay");
+    assert_eq!(created["activity"]["special_handling_table_id"], "tblOther");
+    let id = created["activity"]["activity_period_id"].as_i64().unwrap();
+    payload["settlement_table_id"] = json!("");
+    payload["special_handling_table_id"] = json!("tblOther2");
+    let changed: serde_json::Value = client
+        .put(format!("{periods}/{id}"))
+        .bearer_auth(MUTATION)
+        .json(&payload)
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    assert!(changed["activity"]["settlement_table_id"].is_null());
+    assert_eq!(
+        changed["activity"]["special_handling_table_id"],
+        "tblOther2"
+    );
     Ok(())
 }
 

@@ -97,9 +97,26 @@ pub fn routes() -> Router {
                 .hoop(crate::server::auth::require_management_access)
                 .push(Router::with_path("audit/run").post(run_audit_notice))
                 .push(Router::with_path("audit-results/sync").post(sync_audit_results))
+                .push(Router::with_path("settlement/sync").post(super::koc::sync_settlement))
+                .push(
+                    Router::with_path("special-handling/sync")
+                        .post(super::koc::sync_special_handling),
+                )
                 .push(Router::with_path("manual-sync/run").post(run_manual_sync))
                 .push(Router::with_path("{kind}/run").post(run_workflow))
                 .push(Router::with_path("pending/import").post(import_pending_sources)),
+        )
+        .push(
+            Router::with_path("queries/v2")
+                .hoop(Timeout::new(std::time::Duration::from_secs(30)))
+                .push(Router::with_path("koc/search").post(super::koc::search))
+                .push(
+                    Router::with_path("audit-extra/search")
+                        .hoop_when(crate::server::auth::require_data_access, |req, _| {
+                            req.headers().contains_key("authorization")
+                        })
+                        .post(search_audit_extra),
+                ),
         )
         .push(
             Router::with_path("queries")
@@ -122,7 +139,6 @@ pub fn routes() -> Router {
                 .push(Router::with_path("videos/with-metrics").get(list_videos_with_metrics))
                 .push(Router::with_path("videos/summary").get(video_summary))
                 .push(Router::with_path("videos/top-growth").get(top_video_growth))
-                .push(Router::with_path("v2/audit-extra/search").post(search_audit_extra))
                 .push(
                     Router::with_path("v2/audit-extra/live-pv/weighted-acu-below")
                         .post(audit_extra_live_pv_below_weighted_acu),
@@ -153,6 +169,47 @@ struct QueryProjectPath {
 struct ProjectWorkflowQuery {
     /// 可选活动期次；传入后只根据该期次的 workflow_step 计算状态。
     activity_period_id: Option<i64>,
+}
+
+#[derive(Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub(super) struct PeriodSearchBody {
+    pub activity_period_id: i64,
+    pub project_id: Option<i64>,
+    /// 公开查询只接受非空字符串，不与 conditions 混用。
+    key: Option<String>,
+    #[serde(default)]
+    conditions: std::collections::BTreeMap<String, serde_json::Value>,
+    audit_result: Option<String>,
+    pub limit: Option<i64>,
+    pub offset: Option<i64>,
+}
+
+impl PeriodSearchBody {
+    pub fn normalized(mut self) -> Result<Self, ApiError> {
+        if let Some(key) = self.key.take() {
+            if !self.conditions.is_empty() || key.trim().is_empty() {
+                return Err(ApiError::bad_request("key 不能为空或与 conditions 混用"));
+            }
+            self.conditions.insert("key".into(), key.into());
+        }
+        if self.activity_period_id <= 0 || self.conditions.is_empty() {
+            return Err(ApiError::bad_request(
+                "期次必须为正数且 conditions 不能为空",
+            ));
+        }
+        Ok(self)
+    }
+
+    pub fn only_key(&self) -> Option<&str> {
+        if self.conditions.len() != 1 || self.audit_result.is_some() {
+            return None;
+        }
+        self.conditions
+            .get("key")?
+            .as_str()
+            .filter(|s| !s.trim().is_empty())
+    }
 }
 
 #[endpoint(
@@ -981,21 +1038,50 @@ async fn video_label_summary(
 #[endpoint(
     tags("audit-extra"),
     summary = "按 audit_extra 精确查询视频、直播及最新汇总",
-    description = "只读且幂等的 POST 查询接口。project_id 与 activity_period_id 都必填，服务端会校验期次确实属于该主项目；历史期次也可查询。conditions 是 audit_extra 键值对象，至少一项、最多 20 项，多个条件使用 AND；键名和值均区分大小写，值按 JSON 业务类型精确比较，所以数字 1、字符串 \"1\" 和布尔值 true 不相等，JSON null 也不会匹配缺少该键的记录。飞书历史 `{type,value}` 传输包装会先还原为字符串、数字或布尔业务值再比较；调用方只需传业务值，不要传富文本包装。对象要求完整相等，数组要求元素和顺序完全相等。示例：{\"project_id\":1,\"activity_period_id\":2,\"conditions\":{\"rok_key\":\"ROK\",\"key\":\"<保密值>\"},\"audit_result\":\"审核通过\",\"limit\":100,\"offset\":0}。响应同时返回视频最新 video_daily_metric、直播当前最新行和不受分页影响的汇总；total_play_count 是每个命中视频最新快照的播放量之和，total_live_exposure_pv 只统计 live_exposure_pv。视频和直播分别使用相同的 limit/offset 分页。audit_extra 顶层字段名 key 是机密扩展项：允许作为筛选条件，但绝不会出现在 filters、视频或直播响应中，含该条件的请求也不会写入查询缓存。"
+    description = "只读且幂等的 POST 查询接口。公开查询只需 activity_period_id 和非空字符串 key（或仅 conditions.key），可分页。其他筛选需登录并提供 project_id，服务端校验期次归属。历史期次也可查询。conditions 是 audit_extra 键值对象，至少一项、最多 20 项，多个条件使用 AND；键名和值均区分大小写，值按 JSON 业务类型精确比较，所以数字 1、字符串 \"1\" 和布尔值 true 不相等，JSON null 也不会匹配缺少该键的记录。飞书历史 `{type,value}` 传输包装会先还原为字符串、数字或布尔业务值再比较；调用方只需传业务值，不要传富文本包装。对象要求完整相等，数组要求元素和顺序完全相等。示例：{\"project_id\":1,\"activity_period_id\":2,\"conditions\":{\"rok_key\":\"ROK\",\"key\":\"<保密值>\"},\"audit_result\":\"审核通过\",\"limit\":100,\"offset\":0}。响应同时返回视频最新 video_daily_metric、直播当前最新行和不受分页影响的汇总；total_play_count 是每个命中视频最新快照的播放量之和，total_live_exposure_pv 只统计 live_exposure_pv。视频和直播分别使用相同的 limit/offset 分页。audit_extra 顶层字段名 key 是机密扩展项：允许作为筛选条件，但绝不会出现在 filters、视频或直播响应中，含该条件的请求也不会写入查询缓存。"
 )]
 async fn search_audit_extra(
-    body: RequiredJsonBody<crate::server::audit_extra_query::AuditExtraSearchRequest>,
+    body: RequiredJsonBody<PeriodSearchBody>,
     depot: &mut Depot,
+    res: &mut Response,
 ) -> ApiResult<crate::server::audit_extra_query::AuditExtraSearchResponse> {
-    let filters = body
-        .into_inner()
-        .normalized()
-        .map_err(|error| ApiError::bad_request(error.to_string()))?;
+    let input = body.into_inner().normalized()?;
+    let activity_period_id = input.activity_period_id;
+    let anonymous = super::auth::actor_from_depot(depot).is_err();
+    let key_only = input.only_key().is_some();
+    if anonymous && !key_only {
+        return Err(ApiError::unauthorized("仅按期次和 key 精确查询可免登录"));
+    }
     let state = state_from_depot(depot)?;
-    let project_id = filters.project_id;
-    let activity_period_id = filters.activity_period_id;
-    crate::server::auth::require_project_view(depot, project_id)?;
+    let project_id = match input.project_id {
+        Some(id) => id,
+        None if key_only => sqlx::query_scalar::<_, i64>(
+            "SELECT project_id FROM xingtu_activity_period WHERE activity_period_id = $1",
+        )
+        .bind(activity_period_id)
+        .fetch_optional(&state.pool)
+        .await?
+        .ok_or_else(|| ApiError::not_found("未找到匹配记录"))?,
+        None => return Err(ApiError::bad_request("请提供 project_id")),
+    };
+    if !anonymous {
+        super::auth::require_project_view(depot, project_id)?;
+    }
+    let filters = super::audit_extra_query::AuditExtraSearchRequest {
+        project_id,
+        activity_period_id,
+        conditions: input.conditions,
+        audit_result: input.audit_result,
+        limit: input.limit,
+        offset: input.offset,
+    }
+    .normalized()
+    .map_err(|error| ApiError::bad_request(error.to_string()))?;
     let data = if filters.contains_sensitive_condition() {
+        res.headers_mut().insert(
+            "cache-control",
+            salvo::http::header::HeaderValue::from_static("no-store"),
+        );
         crate::server::audit_extra_query::search(&state.pool, filters).await?
     } else {
         let key = cache_key("v2-audit-extra-search", &filters)?;
@@ -1007,7 +1093,11 @@ async fn search_audit_extra(
             })
             .await?
     }
+    .filter(|result| !anonymous || result.summary.total_content_count > 0)
     .ok_or_else(|| {
+        if anonymous {
+            return ApiError::not_found("未找到匹配记录");
+        }
         ApiError::not_found(format!(
             "主项目 {project_id} 不存在，或活动期次 {activity_period_id} 不属于该项目"
         ))

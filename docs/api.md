@@ -1625,11 +1625,42 @@ Batch 支持单种或混合 ID，至少传一个。ID 按字符串精确匹配�
 
 `limit` 默认 50，范围 1..500，`offset` 默认 0。分页作用于全部命中记录，先按类型（直播在前），再按 ID 和内容配置 ID 排序。取下一页时保留原 ID 参数或数组，把 `meta.next_offset` 传为 `offset`。
 
+## KOC 期次数据
+
+期次新增、完整替换和详情接口支持 `settlement_table_id`（结算表）与 `special_handling_table_id`（特殊处理表），都选自本期 `bitable_url`，可独立留空。管理前端在期次编辑页选表，保存后从期次列表的「KOC 数据」执行同步或查询。完整替换时请保留仍在使用的表 ID。更换或清空绑定会立即清除对应的旧快照，更换多维表地址会清除两张快照。
+
+| POST 接口 | 权限 | 作用 |
+| --- | --- | --- |
+| `/api/v1/workflows/settlement/sync` | 项目管理 | 同步结算表 |
+| `/api/v1/workflows/special-handling/sync` | 项目管理 | 同步特殊处理表 |
+| `/api/v1/queries/v2/koc/search` | 期次和 key | 查询两张快照 |
+| `/api/v1/queries/v2/audit-extra/search` | 仅按期次和 key 查询可匿名 | 查询视频、直播及最新汇总 |
+
+两条同步接口都接收 `{"activity_period_id":67}`，成功返回期次 ID 和 `records_synced`。使用项目的数据应用读取整张表，校验成功后仅替换当前期次对应的快照。空表同步成功会清空该快照。读取失败、无效行和重复组合会中止本次写入。
+
+每行使用 `uid`（也接受 `UID`、`koc_uid`）和 `key`，其余列保存到 `content`。两表各自按期次、UID 和 key 联合唯一。建议 UID 和 key 用文本列，保留前导零。相同 key 在同一期次匹配多个 UID 时，持有该 key 的人能看到这些 UID 对应的全部公开内容。生产环境请使用足够长的随机 key，避免可枚举的短码。
+
+两条只读接口都接受以下匿名请求体。浏览器按 `CORS_DOMAIN` 配置放行。请使用 HTTPS、`Content-Type: application/json`，匿名请求省略 `Authorization`，不要将 key 放入 URL。
+
+```json
+{
+  "project_id": 2,
+  "activity_period_id": 67,
+  "conditions": { "key": "00123" },
+  "limit": 500,
+  "offset": 0
+}
+```
+
+也可简写为 `{"activity_period_id":67,"key":"00123"}`。传入 `project_id` 时必须匹配期次归属。匿名请求仅接受单个非空字符串 key，区分大小写，不能附加其他条件或审核状态。查询结果不回显查询 key。对象和数组会递归移除以尖括号包裹的字段以及字段名中含 `<x>` 的列，包含 JSON 对象或数组的文本列也会过滤。
+
+KOC 查询返回 `activity_period_id`、`settlements` 和 `special_handlings`。后两项都是 `{koc_uid, content}` 数组，各自按 UID 排序和分页，默认全部返回，指定 limit 时每表最多 500 行。无匹配时对应数组为空。审核查询默认每类返回 100 条，最多 500 条，匿名未命中统一返回 404。
+
 ## audit_extra 扩展查询
 
 ### `POST /api/v1/queries/v2/audit-extra/search`
 
-按主项目、活动期次和一个或多个 `audit_extra` 条件查询视频、直播最新详情及汇总。多个条件使用 AND，字符串、数字和布尔值按业务 JSON 类型精确匹配。
+按主项目、活动期次和一个或多个 `audit_extra` 条件查询视频、直播最新详情及汇总。除上述匿名精确查询外均需项目读取权限。多个条件使用 AND，字符串、数字和布尔值按业务 JSON 类型精确匹配。
 
 飞书返回的 `{ "type": 1, "value": [{ "text": "..." }] }` 传输包装会在入库前转换为普通字符串；数字和布尔值也会去掉 `type/value` 外壳并保留原类型。因此客户端只传业务值，不要传飞书富文本结构。
 
@@ -1637,6 +1668,7 @@ Batch 支持单种或混合 ID，至少传一个。ID 按字符串精确匹配�
 
 ```bash
 curl -X POST "https://api.example.com/api/v1/queries/v2/audit-extra/search" \
+  -H "Authorization: Bearer ${JWT}" \
   -H "Content-Type: application/json" \
   -d '{
     "project_id": 1,

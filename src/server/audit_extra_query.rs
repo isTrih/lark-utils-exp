@@ -463,9 +463,11 @@ pub async fn search(
                 AND period.activity_period_id = $2
                 AND config.content_type = 'video'
                 AND video.audit_extra @> $5::jsonb
+                AND (NOT ($3::jsonb ? 'key') OR
+                     normalize_audit_extra_field_value(video.audit_extra -> 'key') = $3::jsonb -> 'key')
                 AND NOT EXISTS (
                     SELECT 1
-                    FROM jsonb_each($3::jsonb) AS condition(key, value)
+                    FROM jsonb_each($3::jsonb - 'key') AS condition(key, value)
                     WHERE normalize_audit_extra_field_value(
                         video.audit_extra -> condition.key
                     ) IS DISTINCT FROM condition.value
@@ -495,9 +497,11 @@ pub async fn search(
                 AND period.activity_period_id = $2
                 AND config.content_type = 'live'
                 AND live.audit_extra @> $5::jsonb
+                AND (NOT ($3::jsonb ? 'key') OR
+                     normalize_audit_extra_field_value(live.audit_extra -> 'key') = $3::jsonb -> 'key')
                 AND NOT EXISTS (
                     SELECT 1
-                    FROM jsonb_each($3::jsonb) AS condition(key, value)
+                    FROM jsonb_each($3::jsonb - 'key') AS condition(key, value)
                     WHERE normalize_audit_extra_field_value(
                         live.audit_extra -> condition.key
                     ) IS DISTINCT FROM condition.value
@@ -533,8 +537,11 @@ pub async fn search(
         total_live_exposure_pv: summary_row.try_get("total_live_exposure_pv")?,
     };
 
-    let video_rows = sqlx::query(
-        r#"
+    let video_rows = if offset >= video_count {
+        Vec::new()
+    } else {
+        sqlx::query(
+            r#"
         SELECT
             video.content_config_id,
             video.video_id,
@@ -581,9 +588,11 @@ pub async fn search(
             AND period.activity_period_id = $2
             AND config.content_type = 'video'
             AND video.audit_extra @> $5::jsonb
+            AND (NOT ($3::jsonb ? 'key') OR
+                 normalize_audit_extra_field_value(video.audit_extra -> 'key') = $3::jsonb -> 'key')
             AND NOT EXISTS (
                 SELECT 1
-                FROM jsonb_each($3::jsonb) AS condition(key, value)
+                FROM jsonb_each($3::jsonb - 'key') AS condition(key, value)
                 WHERE normalize_audit_extra_field_value(
                     video.audit_extra -> condition.key
                 ) IS DISTINCT FROM condition.value
@@ -592,23 +601,27 @@ pub async fn search(
         ORDER BY video.publish_time DESC, video.content_config_id, video.video_id
         LIMIT $6 OFFSET $7
         "#,
-    )
-    .bind(request.project_id)
-    .bind(request.activity_period_id)
-    .bind(&conditions)
-    .bind(&audit_result)
-    .bind(&indexable_conditions)
-    .bind(limit)
-    .bind(offset)
-    .fetch_all(&mut *tx)
-    .await?;
+        )
+        .bind(request.project_id)
+        .bind(request.activity_period_id)
+        .bind(&conditions)
+        .bind(&audit_result)
+        .bind(&indexable_conditions)
+        .bind(limit)
+        .bind(offset)
+        .fetch_all(&mut *tx)
+        .await?
+    };
     let videos = video_rows
         .into_iter()
         .map(video_from_row)
         .collect::<Result<Vec<_>, sqlx::Error>>()?;
 
-    let live_rows = sqlx::query(
-        r#"
+    let live_rows = if offset >= live_session_count {
+        Vec::new()
+    } else {
+        sqlx::query(
+            r#"
         SELECT
             live.content_config_id,
             live.live_room_id,
@@ -646,9 +659,11 @@ pub async fn search(
             AND period.activity_period_id = $2
             AND config.content_type = 'live'
             AND live.audit_extra @> $5::jsonb
+            AND (NOT ($3::jsonb ? 'key') OR
+                 normalize_audit_extra_field_value(live.audit_extra -> 'key') = $3::jsonb -> 'key')
             AND NOT EXISTS (
                 SELECT 1
-                FROM jsonb_each($3::jsonb) AS condition(key, value)
+                FROM jsonb_each($3::jsonb - 'key') AS condition(key, value)
                 WHERE normalize_audit_extra_field_value(
                     live.audit_extra -> condition.key
                 ) IS DISTINCT FROM condition.value
@@ -657,16 +672,17 @@ pub async fn search(
         ORDER BY live.start_time DESC, live.content_config_id, live.live_room_id
         LIMIT $6 OFFSET $7
         "#,
-    )
-    .bind(request.project_id)
-    .bind(request.activity_period_id)
-    .bind(&conditions)
-    .bind(&audit_result)
-    .bind(&indexable_conditions)
-    .bind(limit)
-    .bind(offset)
-    .fetch_all(&mut *tx)
-    .await?;
+        )
+        .bind(request.project_id)
+        .bind(request.activity_period_id)
+        .bind(&conditions)
+        .bind(&audit_result)
+        .bind(&indexable_conditions)
+        .bind(limit)
+        .bind(offset)
+        .fetch_all(&mut *tx)
+        .await?
+    };
     let live_sessions = live_rows
         .into_iter()
         .map(live_from_row)
@@ -1074,13 +1090,12 @@ pub(crate) fn page<T>(data: Vec<T>, total: i64, limit: i64, offset: i64) -> Audi
 ///
 /// 嵌套对象中的同名字段属于其对象自身的数据，不在这个顶层保密约定内。
 pub(crate) fn redact_audit_extra(value: Value) -> Value {
-    match value {
-        Value::Object(mut object) => {
-            object.remove(SENSITIVE_AUDIT_EXTRA_KEY);
-            Value::Object(object)
-        }
-        other => other,
+    let mut value = value;
+    if let Some(object) = value.as_object_mut() {
+        object.remove(SENSITIVE_AUDIT_EXTRA_KEY);
     }
+    super::koc::redact_hidden(&mut value);
+    value
 }
 
 fn redact_condition_map(conditions: BTreeMap<String, Value>) -> BTreeMap<String, Value> {

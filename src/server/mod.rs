@@ -9,6 +9,7 @@ pub mod cache;
 pub mod data_protection;
 pub mod data_sync;
 pub mod error;
+mod koc;
 pub mod live_replay;
 pub mod login;
 pub mod query;

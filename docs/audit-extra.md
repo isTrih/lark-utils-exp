@@ -64,7 +64,7 @@ Content-Type: application/json
 }
 ```
 
-- `project_id` 和 `activity_period_id` 都必填。接口会校验期次属于指定主项目，错配时返回 `404`。
+- 仅按期次和非空字符串 `conditions.key` 精确查询时允许匿名访问，可省略 `project_id`。详见 [KOC 期次数据](api.md#koc-期次数据)。其他筛选须具备项目读取权限，并提供 `project_id` 和 `activity_period_id`。项目与期次错配时返回 `404`。
 - `conditions` 至少包含一个、最多包含 20 个键值；多个条件为 AND，键名和值均区分大小写。
 - 值按 JSON 类型精确匹配：数字 `1`、字符串 `"1"`、布尔值 `true` 互不相等。
 - 写入数据库前会移除飞书 `{ "type": 1, "value": [...] }` 等传输包装：富文本片段按顺序拼接成普通字符串，数字和布尔值保留原类型。新增 migration 也会清理已有包装值；查询期间仍兼容滚动发布时短暂出现的旧包装数据。
