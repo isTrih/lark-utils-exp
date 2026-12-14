@@ -28,7 +28,7 @@ https://api.example.com
 
 服务会接受或生成 `X-Request-ID`，在响应头和错误体中回传。内部错误只向客户端返回
 `internal_error + 服务内部错误`，完整错误链仅进入结构化日志。除健康检查、文档、飞书登录入口
-和独立飞书连接器外，数据查询与管理接口均要求
+、独立飞书连接器、创作者网站公开查询和现有按期次与 key 的匿名查询外，数据查询与管理接口默认要求
 `Authorization: Bearer <JWT>`。默认飞书应用登录可查看并管理全部项目；非默认应用登录只可
 访问默认管理员授予的项目，并按 `can_manage` 决定是否可编辑项目和期次。为兼容内部运维，
 `MUTATION_API_TOKEN` 仍等价于默认管理员；`INTERNAL_API_TOKEN` 只允许读取全部查询接口。
@@ -1038,6 +1038,63 @@ morning 待审核数量统计。不要把字符串 `"NULL"` 当作表 ID。
 
 期次详情返回期次固有配置和其下直播/视频内容配置。旧 `/admin/activities*` 和全局
 `/admin/auditors*` 已移除；这是 1.0.0 的不兼容收口，不提供别名路由。
+
+## 创作者网站公开查询
+
+以下两个接口不需要 Authorization，沿用服务的 CORS 域名配置。响应不包含 UID、作品明细、审核扩展字段或业务配置。原来的项目、内容、视频、直播及门槛查询接口仍需鉴权。
+
+### `GET /api/v1/queries/public/projects`
+
+无参数。返回项目 1、2、3 中项目与期次均启用的记录，按期次 ID 降序。浏览器可按项目过滤、校验 URL 中的项目和期次归属。示例：
+
+```json
+[
+  {"project_id":1,"activity_period_id":68,"period":"万国26年12月第十九期"},
+  {"project_id":2,"activity_period_id":67,"period":"万龙11月18期"},
+  {"project_id":3,"activity_period_id":61,"period":"26年10月·第二期"}
+]
+```
+
+服务端列表缓存无 TTL。每次读取只核对数据库版本，版本变化后按需重载。同版本并发加载合并，不因指标同步刷新。项目或期次启停、期次增删、改名或变更归属等操作由数据库触发器维护版本。响应带 `ETag` 和 `Cache-Control: public, no-cache`（可存储，复用前须验证）。浏览器可自动验证，手动传 `If-None-Match` 命中时返回 304，无响应体。
+
+### `POST /api/v1/queries/public/summary`
+
+只接受两个正整数。多传条件、门槛或 UID 返回 400。项目与期次不匹配、未启用或没有公开汇总（包括项目 2）返回 404。只统计审核通过数据，使用常规查询缓存（工作流写入后失效，最长 5 分钟）。下例均为展示结构的示例，不是固定值。
+
+```js
+async function summary(project_id, activity_period_id) {
+  const response = await fetch("https://api.example.com/api/v1/queries/public/summary", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ project_id, activity_period_id }),
+  });
+  const data = await response.json();
+  if (!response.ok) throw new Error(data.message);
+  return data;
+}
+```
+
+ROK：`await summary(1, 68)`。分别按作者最新累计播放量合计 < 100000、主播时长加权 ACU < 10 取分母。分母不大于 0 时不展示占比。
+
+```json
+{"summary":{"total_play_count":1499144,"total_live_exposure_pv":55132}}
+```
+
+塔塔：`await summary(3, 61)`。一次请求替代配置查询及视频、直播明细分页。
+
+```json
+{
+  "strategy":{"total":14631075,"participants":50,"cutoffs":[{"top":3,"value":1163093},{"top":10,"value":598516},{"top":30,"value":51710}]},
+  "creative":{"total":5699461,"participants":56,"cutoffs":[{"top":3,"value":628325},{"top":10,"value":71047},{"top":30,"value":4811}]},
+  "acu":{"participants":41,"cutoffs":[{"top":3,"value":81.74059254651257},{"top":10,"value":33.089955757636545},{"top":30,"value":6.185813244666113}]},
+  "live":{"total":1175568},
+  "eligibleLive":{"total":787191}
+}
+```
+
+- 攻略、二创按作者累计每个视频的最新播放量。双标签分别计入两类。主播 ACU 按时长加权，排除 ACU 缺失或时长非正的场次。
+- 排名仅统计正值，按降序取第 3、10、30 名，不足则取末位，无人则返回 null。前端以个人值大于等于门槛判断，含并列，多个相应 UID 时不展示个人名次。
+- 直播总 PV 累加全部过审场次的 `live_exposure_pv`。按主播和北京时间开播日期合计，当天过审时长 **≥ 3600 秒** 即算有效天。有效天 ≥ 15、总时长 ≥ 45 小时、总 PV ≥ 20000 时，该主播的过审总 PV 计入达标池。
 
 ## 查询接口
 

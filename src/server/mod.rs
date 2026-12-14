@@ -6,6 +6,7 @@ pub mod audit_extra_query;
 pub mod audit_lookup;
 pub mod auth;
 pub mod cache;
+mod creator;
 pub mod data_protection;
 pub mod data_sync;
 pub mod error;
@@ -261,6 +262,7 @@ fn build_cors_with_rules(rules: Vec<CorsDomainRule>) -> Cors {
         ])
         .allow_headers(AllowHeaders::mirror_request())
         .expose_headers(ExposeHeaders::list([
+            salvo::http::header::ETAG,
             HeaderName::from_static(data_protection::DATA_PROTECTION_HEADER),
             HeaderName::from_static(error::REQUEST_ID_HEADER),
         ]))

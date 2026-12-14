@@ -154,6 +154,7 @@ async fn contracts(
         200
     );
     audit_lookup_contract(&client, &base, pool, &jwt).await?;
+    creator_contract(&client, &base, pool).await?;
     drop(child);
     let (_child, base) = server(database, directory, false).await?;
     assert_eq!(
@@ -167,6 +168,175 @@ async fn contracts(
             .status(),
         503
     );
+    Ok(())
+}
+
+async fn creator_contract(
+    client: &reqwest::Client,
+    base: &str,
+    pool: &sqlx::PgPool,
+) -> anyhow::Result<()> {
+    let queries = format!("{base}/api/v1/queries");
+    let projects = format!("{queries}/public/projects");
+    let summary = format!("{queries}/public/summary");
+    for path in [
+        "projects",
+        "contents",
+        "videos/with-metrics",
+        "v2/live-sessions",
+    ] {
+        assert_eq!(
+            client
+                .get(format!("{queries}/{path}"))
+                .send()
+                .await?
+                .status(),
+            401
+        );
+    }
+    for path in [
+        "video-play/author-total-below",
+        "live-pv/weighted-acu-below",
+    ] {
+        assert_eq!(
+            client
+                .post(format!("{queries}/v2/audit-extra/{path}"))
+                .json(&json!({}))
+                .send()
+                .await?
+                .status(),
+            401
+        );
+    }
+    sqlx::raw_sql(r#"
+        INSERT INTO xingtu_project (project_id,project_key,display_name,notification_receive_id)
+        SELECT n,'prj-'||n,'项目'||n,'chat-'||n FROM unnest(ARRAY[1,3,4]) n;
+        INSERT INTO xingtu_project_account (xingtu_account_id,project_id,is_default)
+        SELECT 'acc-'||n,n,true FROM unnest(ARRAY[1,3,4]) n;
+        INSERT INTO xingtu_activity_period (activity_period_id,project_id,xingtu_account_id,period,task_month,bitable_url)
+        SELECT 100+n,n,'acc-'||n,'活动'||n,'2026-12-01','https://example.test/base/'||n FROM unnest(ARRAY[1,3,4]) n;
+    "#).execute(pool).await?;
+    let res = client
+        .get(&projects)
+        .header("Origin", "https://dashboard.example.test")
+        .send()
+        .await?
+        .error_for_status()?;
+    assert_eq!(
+        res.headers()["access-control-allow-origin"],
+        "https://dashboard.example.test"
+    );
+    let etag = res.headers()["etag"].clone();
+    let list = res.json::<serde_json::Value>().await?;
+    assert_eq!(
+        list[0],
+        json!({"project_id":3,"activity_period_id":103,"period":"活动3"})
+    );
+    assert!(
+        list.as_array()
+            .unwrap()
+            .iter()
+            .all(|row| row["project_id"] != 4 && row.as_object().unwrap().len() == 3)
+    );
+    sqlx::raw_sql("UPDATE query_cache_revision SET revision=revision+1; UPDATE xingtu_activity_period SET period=period WHERE activity_period_id=103;").execute(pool).await?;
+    let revalidate = || client.get(&projects).header("If-None-Match", etag.clone());
+    let same = revalidate().send().await?;
+    assert_eq!(same.status(), 304);
+    assert!(same.bytes().await?.is_empty());
+    sqlx::query("UPDATE xingtu_activity_period SET period='已更新' WHERE activity_period_id=103")
+        .execute(pool)
+        .await?;
+    let changed = revalidate().send().await?;
+    assert_ne!(changed.headers()["etag"], etag);
+    assert_eq!(
+        changed.json::<serde_json::Value>().await?[0]["period"],
+        "已更新"
+    );
+
+    let post = |id, period| {
+        client
+            .post(&summary)
+            .json(&json!({"project_id":id,"activity_period_id":period}))
+    };
+    for (id, period) in [(1, 103), (3, 101), (4, 104), (2, 67)] {
+        assert_eq!(post(id, period).send().await?.status(), 404);
+    }
+    assert_eq!(
+        client
+            .post(&summary)
+            .json(&json!({"project_id":3,"activity_period_id":103,"conditions":{"key":"x"}}))
+            .send()
+            .await?
+            .status(),
+        400
+    );
+    let empty = post(3, 103)
+        .send()
+        .await?
+        .error_for_status()?
+        .json::<serde_json::Value>()
+        .await?;
+    assert_eq!(empty["acu"]["cutoffs"][0], json!({"top":3,"value":null}));
+
+    sqlx::raw_sql(r#"
+        INSERT INTO xingtu_activity_content_config (activity_period_id,content_type,xingtu_task_id,main_table_id)
+        SELECT n, kind::xingtu_content_type, kind||n,'table'||n FROM unnest(ARRAY[101,103]) n CROSS JOIN unnest(ARRAY['video','live']) kind;
+        INSERT INTO xingtu_feishu_source (content_config_id,content_type,feishu_sheet_url,trigger_type,stat_date)
+        SELECT content_config_id,content_type,'https://example.test/'||content_config_id,'manual','2026-12-01'
+        FROM xingtu_activity_content_config WHERE activity_period_id IN (101,103);
+        INSERT INTO video_content (content_config_id,video_id,author_uid,publish_time,audit_result,audit_extra)
+        SELECT content_config_id,'v'||n,CASE WHEN n<3 THEN 'one' ELSE 'two' END,'2026-12-01',
+            CASE WHEN n=4 THEN '拒绝' ELSE '审核通过' END,
+            CASE WHEN n=1 THEN '{"extra_tag":["攻略","二创"]}'::jsonb ELSE '{"extra_tag":"攻略"}'::jsonb END
+        FROM xingtu_activity_content_config CROSS JOIN generate_series(1,4) n
+        WHERE activity_period_id IN (101,103) AND content_type='video';
+        INSERT INTO video_daily_metric (content_config_id,feishu_source_id,stat_date,video_id,play_count)
+        SELECT content_config_id,feishu_source_id,'2026-12-01'::date+d,video_id,
+          CASE WHEN d=0 THEN 5 WHEN video_id='v3' THEN 23 ELSE 50000 END
+        FROM xingtu_activity_content_config JOIN xingtu_feishu_source USING(content_config_id)
+        JOIN video_content USING(content_config_id) CROSS JOIN generate_series(0,1) d
+        WHERE activity_period_id IN (101,103);
+        -- 两位主播均超 45 小时、满 2 万 PV，第 15 天各分两场播满 3600 / 3599 秒。
+        INSERT INTO live_session (content_config_id,feishu_source_id,live_room_id,anchor_uid,start_time,
+            live_duration_seconds,live_exposure_pv,acu,audit_result)
+        SELECT content_config_id,feishu_source_id,uid||n,uid,'2026-12-01'::date+least(n,15),
+          CASE WHEN n<=14 THEN 12000 WHEN n=16 AND uid='b' THEN 1799 ELSE 1800 END,
+          1250, CASE WHEN n>14 THEN NULL WHEN uid='b' THEN 10 ELSE 5 END,'审核通过'
+        FROM xingtu_activity_content_config JOIN xingtu_feishu_source USING(content_config_id)
+        CROSS JOIN generate_series(1,16) n CROSS JOIN unnest(ARRAY['a','b']) uid
+        WHERE activity_period_id IN (101,103) AND xingtu_activity_content_config.content_type='live';
+        UPDATE query_cache_revision SET revision=revision+1;
+    "#).execute(pool).await?;
+    let rok = post(1, 101)
+        .send()
+        .await?
+        .error_for_status()?
+        .json::<serde_json::Value>()
+        .await?;
+    assert_eq!(
+        rok,
+        json!({"summary":{"total_play_count":23,"total_live_exposure_pv":20000}})
+    );
+    let tata = post(3, 103)
+        .send()
+        .await?
+        .error_for_status()?
+        .json::<serde_json::Value>()
+        .await?;
+    let cuts = |value: serde_json::Value| json!([{"top":3,"value":value},{"top":10,"value":value},{"top":30,"value":value}]);
+    assert_eq!(
+        tata,
+        json!({
+            "strategy":{"total":100023,"participants":2,"cutoffs":cuts(json!(23))},
+            "creative":{"total":50000,"participants":1,"cutoffs":cuts(json!(50000))},
+            "acu":{"participants":2,"cutoffs":cuts(json!(5.0))},
+            "live":{"total":40000},"eligibleLive":{"total":20000}
+        })
+    );
+    sqlx::query("UPDATE xingtu_project SET is_active=false WHERE project_id=3")
+        .execute(pool)
+        .await?;
+    assert_eq!(post(3, 103).send().await?.status(), 404);
     Ok(())
 }
 

@@ -11,6 +11,7 @@ pub struct AppState {
     pub pool: PgPool,
     pub workflow: XingtuWorkflowService,
     pub query_cache: QueryCache,
+    pub(super) creator_periods: super::creator::PeriodCache,
     pub login: LoginService,
     pub recovered_workflow_runs: u64,
 }
@@ -24,6 +25,10 @@ impl AppState {
     ) -> Self {
         Self {
             query_cache: QueryCache::new(pool.clone()),
+            creator_periods: super::creator::PeriodCache::builder()
+                .max_capacity(1)
+                .eviction_policy(moka::policy::EvictionPolicy::lru())
+                .build(),
             pool,
             workflow,
             login,

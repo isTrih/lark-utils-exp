@@ -107,6 +107,12 @@ pub fn routes() -> Router {
                 .push(Router::with_path("pending/import").post(import_pending_sources)),
         )
         .push(
+            Router::with_path("queries/public")
+                .hoop(Timeout::new(std::time::Duration::from_secs(30)))
+                .push(Router::with_path("projects").get(super::creator::projects))
+                .push(Router::with_path("summary").post(super::creator::period_summary)),
+        )
+        .push(
             Router::with_path("queries/v2")
                 .hoop(Timeout::new(std::time::Duration::from_secs(30)))
                 .push(Router::with_path("koc/search").post(super::koc::search))
