@@ -116,6 +116,7 @@ cargo run --bin server
 | `INTERNAL_API_TOKEN` | 可选 | 可信内部应用只读访问全部 `/api/v1/queries` 的独立 Bearer Token，不可管理项目。 |
 | `ADMIN_API_TOKEN` | 兼容项 | 仅在未配置 `MUTATION_API_TOKEN` 时作为旧部署回退。 |
 | `XINGTU_SESSION_UPLOAD_TOKEN` | 使用插件时必需 | 插件共享上传 Token，只允许上传登录态。 |
+| `XINGTU_TRUSTED_PROXY_IPS` | 可选 | 登录态上传审计的可信直连代理 IP，逗号分隔。默认忽略转发头。详见 [API 文档](docs/api.md)。 |
 | `XINGTU_SESSION_ENCRYPTION_KEY` | 必需 | 标准 Base64，解码后恰好 32 字节；用于 AES-256-GCM 加密数据库中的星图登录态。 |
 | `XINGTU_SESSION_ENCRYPTION_KEY_ID` | 可选 | 登录态密钥标识，默认 `primary`。 |
 | `LARK_PROJECT_CREDENTIAL_ENCRYPTION_KEY` | 推荐 | 项目级飞书 APP_SECRET 的 AES-256-GCM 根密钥；标准 Base64，解码后恰好 32 字节。未配置时回退 API 数据密钥或星图登录态密钥。 |

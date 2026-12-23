@@ -154,6 +154,28 @@ async fn contracts(
         200
     );
     audit_lookup_contract(&client, &base, pool, &jwt).await?;
+    let upload =
+        || {
+            client.post(format!("{base}/api/v1/xingtu/sessions"))
+        .header("X-Real-IP","192.0.2.12")
+        .header("User-Agent", "Windows Chrome/159.0.0.0")
+        .json(&json!({"xingtu_account_id":"lookup-account","cookie":"","csrf_token":"test-only"}))
+        };
+    assert_eq!(upload().send().await?.status(), 401);
+    let rejected = upload().bearer_auth("http-test-upload-key").send().await?;
+    assert_eq!(rejected.status(), 400);
+    let body = rejected.json::<serde_json::Value>().await?;
+    assert_eq!(body["ok"], false);
+    assert!(!body.to_string().contains("test-only"));
+    let rows:Vec<(String,String,String)>=sqlx::query_as("SELECT outcome,host(source_ip),browser FROM xingtu_session_upload_history WHERE xingtu_account_id='lookup-account'").fetch_all(pool).await?;
+    assert_eq!(
+        rows,
+        vec![(
+            "malformed".to_owned(),
+            "127.0.0.1".to_owned(),
+            "Chrome/159".to_owned()
+        )]
+    );
     creator_contract(&client, &base, pool).await?;
     drop(child);
     let (_child, base) = server(database, directory, false).await?;

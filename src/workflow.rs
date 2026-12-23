@@ -9,7 +9,7 @@ use crate::pipeline::audit_result_sync::{AuditResultSyncResult, sync_audit_resul
 use crate::pipeline::workflow::run_activity_sync_workflow_with_client;
 use crate::workflow_run::WorkflowRunRepository;
 use crate::xingtu::account::{
-    XingtuAccountRepository, XingtuProjectAccount, XingtuSessionRegistry,
+    UploadOutcome, UploadSource, XingtuAccountRepository, XingtuProjectAccount,
 };
 use crate::xingtu::activity_config::{WorkflowActivityScope, XingtuActivityConfigRepository};
 use crate::xingtu::data_import::{
@@ -17,7 +17,7 @@ use crate::xingtu::data_import::{
     import_pending_feishu_sources_for_project,
 };
 use crate::xingtu::trace::{
-    TraceRoundResult, XingtuTraceRunOptions, run_xingtu_trace_once_with_registry,
+    TraceRoundResult, XingtuTraceRunOptions, run_xingtu_trace_once_with_accounts,
 };
 use crate::xingtu::{ExportTaskOptions, XingtuSession};
 use anyhow::{Context, anyhow};
@@ -197,7 +197,6 @@ pub struct XingtuWorkflowService {
     pub account_repo: XingtuAccountRepository,
     pub message_history_repo: CardMessageHistoryRepository,
     pub workflow_run_repo: WorkflowRunRepository,
-    pub session_registry: XingtuSessionRegistry,
     pub lark: LarkClient,
     pub project_lark: ProjectFeishuAppStore,
     write_lock: Arc<Mutex<()>>,
@@ -210,7 +209,6 @@ impl XingtuWorkflowService {
         account_repo: XingtuAccountRepository,
         message_history_repo: CardMessageHistoryRepository,
         workflow_run_repo: WorkflowRunRepository,
-        session_registry: XingtuSessionRegistry,
         lark: LarkClient,
         project_lark: ProjectFeishuAppStore,
     ) -> Self {
@@ -220,59 +218,33 @@ impl XingtuWorkflowService {
             account_repo,
             message_history_repo,
             workflow_run_repo,
-            session_registry,
             lark,
             project_lark,
             write_lock: Arc::new(Mutex::new(())),
         }
     }
 
-    /// 接收并保存某个项目星图账号的登录态。
-    pub async fn upsert_xingtu_session(
+    pub(crate) async fn upsert_xingtu_session(
         &self,
-        xingtu_account_id: &str,
+        account_id: &str,
         session: XingtuSession,
-    ) -> anyhow::Result<()> {
-        let received_at = self
+        source: UploadSource,
+    ) -> anyhow::Result<UploadOutcome> {
+        let account_id = account_id.trim();
+        let client = crate::xingtu::XingtuClient::new()?;
+        let outcome = self
             .account_repo
-            .upsert_session(xingtu_account_id, &session)
+            .validate_upload(&client, account_id, &session, source)
             .await?;
-        let client = self
-            .session_registry
-            .set_session(xingtu_account_id, session)
-            .await?;
-        match verify_and_record_login(&self.account_repo, xingtu_account_id, received_at, &client)
-            .await
+        if outcome == UploadOutcome::Accepted
+            && let Err(error) = self
+                .workflow_run_repo
+                .clear_notification("login_invalid", account_id)
+                .await
         {
-            Ok(result) if result.valid => {
-                if let Err(error) = self
-                    .workflow_run_repo
-                    .clear_notification("login_invalid", xingtu_account_id)
-                    .await
-                {
-                    tracing::error!(account_id = xingtu_account_id, error = ?error, "清理登录失效通知冷却状态失败");
-                }
-            }
-            Ok(_) => {}
-            Err(error) => {
-                tracing::warn!(account_id = xingtu_account_id, error = ?error, "登录态已保存，但即时校验未能确认状态");
-            }
+            tracing::error!(account_id, error = ?error, "清理登录失效通知冷却状态失败");
         }
-        Ok(())
-    }
-
-    /// 从数据库恢复已保存的登录态到内存注册表。
-    pub async fn restore_sessions_from_db(&self) -> anyhow::Result<usize> {
-        let sessions = self.account_repo.list_stored_sessions().await?;
-        let count = sessions.len();
-
-        for stored in sessions {
-            self.session_registry
-                .set_session(&stored.xingtu_account_id, stored.session)
-                .await?;
-        }
-
-        Ok(count)
+        Ok(outcome)
     }
 
     /// 执行每日早、手动周期或每日晚工作流。
@@ -591,9 +563,9 @@ impl XingtuWorkflowService {
 
         let trace = self
             .tracked_step(workflow_run_id, activity_period_id, "xingtu_export", async {
-                run_xingtu_trace_once_with_registry(
+                run_xingtu_trace_once_with_accounts(
                     &self.activity_repo,
-                    &self.session_registry,
+                    &self.account_repo,
                     XingtuTraceRunOptions {
                         export_options: ExportTaskOptions::default(),
                         activity_period_id: Some(activity_period_id),

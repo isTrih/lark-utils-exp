@@ -1,4 +1,4 @@
-use crate::xingtu::account::XingtuSessionRegistry;
+use crate::xingtu::account::XingtuAccountRepository;
 use crate::xingtu::activity_config::{
     ExportableContent, FeishuSourceInsertOptions, XingtuActivityConfigRepository,
 };
@@ -112,13 +112,13 @@ pub async fn run_xingtu_trace_once(
     Ok(round)
 }
 
-/// 使用账号注册表运行一轮星图源 Sheet 链接拉取。
+/// 每项导出从数据库加载最新已接受的版本，避免实例之间沿用不同的登录态。
 ///
 /// 服务化后每个项目可能使用不同星图账号，因此这里按内容配置中的
 /// `xingtu_account_id` 选择对应登录态。
-pub async fn run_xingtu_trace_once_with_registry(
+pub async fn run_xingtu_trace_once_with_accounts(
     repo: &XingtuActivityConfigRepository,
-    registry: &XingtuSessionRegistry,
+    accounts: &XingtuAccountRepository,
     options: XingtuTraceRunOptions,
 ) -> anyhow::Result<TraceRoundResult> {
     let contents = repo
@@ -139,8 +139,8 @@ pub async fn run_xingtu_trace_once_with_registry(
     for (index, content) in contents.into_iter().enumerate() {
         sleep_between_export_tasks(index, options.jitter_before_first_export).await;
         let error_context = trace_error_context(&content);
-        let xingtu = registry
-            .get_client(&content.xingtu_account_id)
+        let (_, session) = accounts
+            .session_for_check(&content.xingtu_account_id)
             .await
             .with_context(|| {
                 format!(
@@ -149,6 +149,8 @@ pub async fn run_xingtu_trace_once_with_registry(
                 )
             })?;
 
+        let xingtu = XingtuClient::new()?;
+        xingtu.set_session(session).await?;
         let result = trace_single_content(repo, &xingtu, content, options.clone())
             .await
             .with_context(|| error_context)?;

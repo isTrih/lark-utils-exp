@@ -240,10 +240,31 @@ Git 提交。`git_commit` 与 `built_at` 同时写入镜像 OCI labels 和程序
 Cookie/CSRF 明文。部署必须配置 `XINGTU_SESSION_ENCRYPTION_KEY`，或显式复用
 `API_DATA_ENCRYPTION_KEY`。
 
-上传会先将旧检测状态重置为 `unknown`，再立即用新凭证校验并刷新状态。明确成功标为
-`valid`，星图明确返回 `11001`（用户未登录）才标为 `invalid`。网络、限流、权限或响应
-格式异常保留为 `unknown`，记录检测错误；凭证保存成功仍返回 `{ "ok": true }`。
-上传校验本身不发送失效通知。有效凭证会清除旧失效通知的冷却状态。
+从 3.14.0 开始，先独立校验候选凭证，明确通过才在一个事务内保存、标为 `valid` 并记录上传结果。
+只有此时返回 HTTP 200 和 `{ "ok": true }`。校验不通过时保留原凭证与原检测状态，不发送失效通知。
+工作流在每项导出前从数据库读取已接受的版本。旧版本曾被覆盖的有效凭证无法恢复，升级后需重新登录并提交一次。
+
+| HTTP | 上传记录 outcome | 处理 |
+|---|---|---|
+| 200 | accepted | 已采用 |
+| 400 | invalid / malformed | 星图返回 11001 未登录或必填凭证为空，未采用 |
+| 409 | superseded | 更新的有效版本已提交，旧请求未采用 |
+| 503 | check_failed | 网络、权限、限流或响应异常，无法确认有效性，未采用 |
+
+已鉴权且请求体可解析的已知账号会写入 `xingtu_session_upload_history`。只记录来源和设备摘要，
+不存原始请求、凭证或完整 UA。仅供授权运维查询，同一出口 IP 或浏览器版本不代表同一台设备。
+
+```sql
+SELECT received_at AT TIME ZONE 'Asia/Shanghai' AS received_bj,
+       host(peer_ip) AS peer, host(source_ip) AS source, client_os, browser, outcome
+FROM xingtu_session_upload_history
+WHERE xingtu_account_id = 'demo-xingtu-account'
+ORDER BY received_at DESC LIMIT 50;
+```
+
+默认使用直连 IP。若经 Nginx，确认后端端口只允许该代理访问，在代理中设置
+`proxy_set_header X-Real-IP $remote_addr;` 覆盖客户端输入，再将后端看到的代理 IP 写入
+`XINGTU_TRUSTED_PROXY_IPS`（精确 IP，多个用逗号分隔）。可信代理未传有效 IP 时只保留 peer。
 
 请求体：
 

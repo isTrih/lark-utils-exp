@@ -6,8 +6,25 @@ use chrono::{DateTime, Utc};
 use serde::Serialize;
 use serde_json::Value;
 use sqlx::{PgPool, Row};
-use std::{collections::HashMap, sync::Arc};
-use tokio::sync::RwLock;
+use std::net::IpAddr;
+
+#[derive(Default)]
+pub(crate) struct UploadSource {
+    pub peer_ip: Option<IpAddr>,
+    pub source_ip: Option<IpAddr>,
+    pub client_os: Option<&'static str>,
+    pub browser: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum UploadOutcome {
+    Accepted,
+    Invalid,
+    CheckFailed,
+    Superseded,
+    Malformed,
+    UnknownAccount,
+}
 
 /// 数据库中的项目星图账号。
 #[derive(Debug, Clone, Serialize)]
@@ -55,13 +72,6 @@ impl XingtuProjectAccount {
     }
 }
 
-/// 数据库中保存的星图登录态。
-#[derive(Debug, Clone, Serialize)]
-pub struct StoredXingtuSession {
-    pub xingtu_account_id: String,
-    pub session: XingtuSession,
-}
-
 /// 星图账号和登录态仓储。
 #[derive(Clone)]
 pub struct XingtuAccountRepository {
@@ -74,67 +84,103 @@ impl XingtuAccountRepository {
         Self { pool, cipher }
     }
 
-    /// 写入或更新星图登录态。
-    ///
-    /// 登录态以 AES-256-GCM 密文落库，明文字段仅用于启动时迁移历史数据。
-    pub async fn upsert_session(
+    /// 由数据库确定接收顺序，网络校验期间不持有连接或事务。
+    pub(crate) async fn validate_upload(
         &self,
-        xingtu_account_id: &str,
+        client: &crate::xingtu::XingtuClient,
+        account_id: &str,
         session: &XingtuSession,
-    ) -> anyhow::Result<DateTime<Utc>> {
-        if xingtu_account_id.trim().is_empty() {
-            return Err(anyhow!("xingtu_account_id 不能为空"));
-        }
-        session.validate()?;
-
-        let encrypted_payload = self
-            .cipher
-            .encrypt_session(xingtu_account_id.trim(), session)?;
-
-        let mut tx = self.pool.begin().await?;
-        let received_at = sqlx::query_scalar(
-            r#"
-            INSERT INTO xingtu_login_session (
-                xingtu_account_id,
-                cookie,
-                csrf_token,
-                session_key,
-                user_agent,
-                extra_headers,
-                encrypted_payload,
-                encryption_key_id,
-                received_at
-            )
-            VALUES ($1, NULL, NULL, NULL, NULL, '{}'::jsonb, $2, $3, now())
-            ON CONFLICT (xingtu_account_id)
-            DO UPDATE SET
-                cookie = NULL,
-                csrf_token = NULL,
-                session_key = NULL,
-                user_agent = NULL,
-                extra_headers = '{}'::jsonb,
-                encrypted_payload = EXCLUDED.encrypted_payload,
-                encryption_key_id = EXCLUDED.encryption_key_id,
-                received_at = now()
-            RETURNING received_at
-            "#,
+        source: UploadSource,
+    ) -> anyhow::Result<UploadOutcome> {
+        let Some(received_at) = sqlx::query_scalar::<_, DateTime<Utc>>(
+            "SELECT clock_timestamp() FROM xingtu_project_account WHERE xingtu_account_id=$1",
         )
-        .bind(xingtu_account_id.trim())
-        .bind(encrypted_payload)
-        .bind(self.cipher.key_id())
-        .fetch_one(&mut *tx)
-        .await
-        .with_context(|| format!("写入星图登录态失败：{xingtu_account_id}"))?;
-
-        sqlx::query("UPDATE xingtu_project_account SET session_status = 'unknown', last_checked_at = NULL, last_error = NULL WHERE xingtu_account_id = $1")
-            .bind(xingtu_account_id.trim())
-            .execute(&mut *tx).await?;
+        .bind(account_id)
+        .fetch_optional(&self.pool)
+        .await?
+        else {
+            return Ok(UploadOutcome::UnknownAccount);
+        };
+        let mut outcome = if session.validate().is_err() {
+            UploadOutcome::Malformed
+        } else {
+            match client.check_candidate(session).await {
+                Ok(check) if check.valid => UploadOutcome::Accepted,
+                Ok(_) => UploadOutcome::Invalid,
+                Err(_) => UploadOutcome::CheckFailed,
+            }
+        };
+        let mut tx = self.pool.begin().await?;
+        if outcome == UploadOutcome::Accepted
+            && !self
+                .write_session(&mut tx, account_id, session, received_at)
+                .await?
+        {
+            outcome = UploadOutcome::Superseded;
+        }
+        let label = match outcome {
+            UploadOutcome::Accepted => "accepted",
+            UploadOutcome::Invalid => "invalid",
+            UploadOutcome::CheckFailed => "check_failed",
+            UploadOutcome::Superseded => "superseded",
+            UploadOutcome::Malformed => "malformed",
+            UploadOutcome::UnknownAccount => unreachable!(),
+        };
+        sqlx::query(
+            "INSERT INTO xingtu_session_upload_history
+             (xingtu_account_id,received_at,peer_ip,source_ip,client_os,browser,outcome)
+             VALUES ($1,$2,$3::text::inet,$4::text::inet,$5,$6,$7)",
+        )
+        .bind(account_id)
+        .bind(received_at)
+        .bind(source.peer_ip.map(|v| v.to_string()))
+        .bind(source.source_ip.map(|v| v.to_string()))
+        .bind(source.client_os)
+        .bind(source.browser)
+        .bind(label)
+        .execute(&mut *tx)
+        .await?;
         tx.commit().await?;
-        Ok(received_at)
+        tracing::info!(account_id, outcome = label, "星图登录态上传校验完成");
+        Ok(outcome)
     }
 
-    /// 读取所有已保存登录态，服务启动时用于恢复内存客户端。
-    pub async fn list_stored_sessions(&self) -> anyhow::Result<Vec<StoredXingtuSession>> {
+    async fn write_session(
+        &self,
+        tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+        account_id: &str,
+        session: &XingtuSession,
+        received_at: DateTime<Utc>,
+    ) -> anyhow::Result<bool> {
+        let payload = self.cipher.encrypt_session(account_id, session)?;
+        let result = sqlx::query(
+            "INSERT INTO xingtu_login_session
+                (xingtu_account_id, cookie, csrf_token, extra_headers, encrypted_payload, encryption_key_id, received_at)
+             VALUES ($1,NULL,NULL,'{}'::jsonb,$2,$3,$4)
+             ON CONFLICT (xingtu_account_id) DO UPDATE SET
+                cookie=NULL, csrf_token=NULL, session_key=NULL, user_agent=NULL, extra_headers='{}'::jsonb,
+                encrypted_payload=EXCLUDED.encrypted_payload,
+                encryption_key_id=EXCLUDED.encryption_key_id,
+                received_at=EXCLUDED.received_at
+             WHERE xingtu_login_session.received_at < EXCLUDED.received_at"
+        ).bind(account_id).bind(payload).bind(self.cipher.key_id()).bind(received_at)
+         .execute(&mut **tx).await?;
+        if result.rows_affected() == 0 {
+            return Ok(false);
+        }
+        sqlx::query(
+            "UPDATE xingtu_project_account SET
+                session_status='valid', last_checked_at=now(), last_valid_at=now(),
+                last_error=NULL WHERE xingtu_account_id=$1",
+        )
+        .bind(account_id)
+        .execute(&mut **tx)
+        .await?;
+        Ok(true)
+    }
+
+    /// 启动时检查现有密文并迁移旧明文，不再保留跨工作流的登录态副本。
+    pub async fn check_and_migrate_sessions(&self) -> anyhow::Result<usize> {
         let rows = sqlx::query(
             r#"
             SELECT
@@ -153,7 +199,7 @@ impl XingtuAccountRepository {
         .await
         .context("读取星图登录态失败")?;
 
-        let mut sessions = Vec::with_capacity(rows.len());
+        let count = rows.len();
         let mut legacy_sessions = Vec::new();
         for row in rows {
             let xingtu_account_id: String = row.try_get("xingtu_account_id")?;
@@ -183,22 +229,23 @@ impl XingtuAccountRepository {
                     user_agent: row.try_get("user_agent")?,
                     extra_headers: serde_json::from_value(extra_headers_value).unwrap_or_default(),
                 };
-                legacy_sessions.push((xingtu_account_id.clone(), session.clone()));
+                legacy_sessions.push((xingtu_account_id, session.clone()));
                 session
             };
-            sessions.push(StoredXingtuSession {
-                xingtu_account_id,
-                session,
-            });
+            session.validate()?;
         }
 
         for (xingtu_account_id, session) in legacy_sessions {
-            self.upsert_session(&xingtu_account_id, &session)
-                .await
+            let payload = self.cipher.encrypt_session(&xingtu_account_id, &session)?;
+            sqlx::query("UPDATE xingtu_login_session SET cookie=NULL,csrf_token=NULL,
+                session_key=NULL,user_agent=NULL,extra_headers='{}'::jsonb,encrypted_payload=$2,encryption_key_id=$3
+                WHERE xingtu_account_id=$1 AND encrypted_payload IS NULL")
+                .bind(&xingtu_account_id).bind(payload).bind(self.cipher.key_id())
+                .execute(&self.pool).await
                 .with_context(|| format!("迁移历史明文登录态失败：{xingtu_account_id}"))?;
         }
 
-        Ok(sessions)
+        Ok(count)
     }
 
     /// 查询需要巡检登录态的项目账号。
@@ -317,58 +364,6 @@ impl XingtuAccountRepository {
         let payload: Vec<u8> = row.try_get("encrypted_payload")?;
         let session = self.cipher.decrypt_session(account_id, &payload)?;
         Ok((row.try_get("received_at")?, session))
-    }
-}
-
-/// 内存中的星图客户端注册表。
-///
-/// 服务启动后可以先为空；外部通过登录态接收接口写入后，
-/// 调度器会按 `xingtu_account_id` 取出对应客户端执行星图请求。
-#[derive(Clone, Default)]
-pub struct XingtuSessionRegistry {
-    clients: Arc<RwLock<HashMap<String, crate::xingtu::XingtuClient>>>,
-}
-
-impl XingtuSessionRegistry {
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    /// 写入或替换某个项目账号的星图客户端登录态。
-    pub async fn set_session(
-        &self,
-        xingtu_account_id: &str,
-        session: XingtuSession,
-    ) -> anyhow::Result<crate::xingtu::XingtuClient> {
-        if xingtu_account_id.trim().is_empty() {
-            return Err(anyhow!("xingtu_account_id 不能为空"));
-        }
-
-        let client = crate::xingtu::XingtuClient::new()?;
-        client.set_session(session).await?;
-        self.clients
-            .write()
-            .await
-            .insert(xingtu_account_id.trim().to_string(), client.clone());
-        Ok(client)
-    }
-
-    /// 获取某个项目账号的星图客户端。
-    pub async fn get_client(
-        &self,
-        xingtu_account_id: &str,
-    ) -> anyhow::Result<crate::xingtu::XingtuClient> {
-        self.clients
-            .read()
-            .await
-            .get(xingtu_account_id.trim())
-            .cloned()
-            .ok_or_else(|| anyhow!("星图账号 `{xingtu_account_id}` 未注入登录态"))
-    }
-
-    /// 当前内存中已有登录态的账号 ID。
-    pub async fn account_ids(&self) -> Vec<String> {
-        self.clients.read().await.keys().cloned().collect()
     }
 }
 

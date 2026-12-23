@@ -11,6 +11,7 @@ use crate::workflow::{
 };
 use crate::workflow_run::ProjectWorkflowRunRecord;
 use crate::xingtu::XingtuSession;
+use crate::xingtu::account::{UploadOutcome, UploadSource};
 use salvo::extract::{Extractible, Metadata};
 use salvo::oapi::extract::JsonBody;
 use salvo::oapi::{
@@ -19,6 +20,7 @@ use salvo::oapi::{
 use salvo::prelude::*;
 use salvo::timeout::Timeout;
 use serde::{Deserialize, Serialize};
+use std::net::IpAddr;
 
 pub mod health {
     use super::*;
@@ -406,7 +408,7 @@ pub struct ReadyResponse {
     pub version: String,
 }
 
-#[derive(Debug, Deserialize, Serialize, ToSchema)]
+#[derive(Deserialize, ToSchema)]
 struct UpsertSessionRequest {
     /// 项目星图账号 ID。
     xingtu_account_id: String,
@@ -612,17 +614,70 @@ where
     }
 }
 
+fn upload_source(
+    peer: Option<IpAddr>,
+    real_ip: Option<&str>,
+    trusted: &str,
+    ua: &str,
+) -> UploadSource {
+    let peer_ip = peer.map(|ip| ip.to_canonical());
+    let from_proxy = peer_ip.is_some_and(|peer| {
+        trusted
+            .split(',')
+            .filter_map(|ip| ip.trim().parse::<IpAddr>().ok())
+            .any(|ip| ip.to_canonical() == peer)
+    });
+    let source_ip = if from_proxy {
+        real_ip
+            .and_then(|v| v.trim().parse::<IpAddr>().ok())
+            .map(|ip| ip.to_canonical())
+    } else {
+        peer_ip
+    };
+    // 仅记录固定平台和浏览器主版本，避免保存完整 UA 或任意客户端输入。
+    let client_os = ["Android", "iPhone", "iPad", "Windows", "Macintosh", "Linux"]
+        .into_iter()
+        .find(|os| ua.contains(os));
+    let browser = ["Edg", "Chrome", "Firefox", "Version"]
+        .into_iter()
+        .find_map(|name| {
+            let (_, tail) = ua.split_once(&format!("{name}/"))?;
+            let major = tail.split('.').next()?.parse::<u16>().ok()?;
+            let name = if name == "Version" && ua.contains("Safari/") {
+                "Safari"
+            } else {
+                name
+            };
+            Some(format!("{name}/{major}"))
+        });
+    UploadSource {
+        peer_ip,
+        source_ip,
+        client_os,
+        browser,
+    }
+}
+
 #[endpoint(
     tags("xingtu"),
-    summary = "写入或更新星图登录态",
-    description = "保存新凭证后立即检测并刷新账号状态；检测异常时新凭证保留为 unknown，保存仍返回 ok=true，不误报为失效。"
+    summary = "校验并更新星图登录态",
+    description = "仅通过即时校验才保存。未登录返回 400，无法确认返回 503，较新凭证已生效返回 409，均保留原登录态。"
 )]
 async fn upsert_xingtu_session(
+    req: &mut Request,
     body: RequiredJsonBody<UpsertSessionRequest>,
     depot: &mut Depot,
 ) -> ApiResult<OkResponse> {
     let state = state_from_depot(depot)?;
     let body = body.into_inner();
+    let source = upload_source(
+        req.remote_addr().ip(),
+        req.header::<&str>("x-real-ip"),
+        &std::env::var("XINGTU_TRUSTED_PROXY_IPS").unwrap_or_default(),
+        req.header::<&str>("user-agent")
+            .or(body.user_agent.as_deref())
+            .unwrap_or_default(),
+    );
     let session = XingtuSession {
         cookie: body.cookie,
         csrf_token: body.csrf_token,
@@ -631,12 +686,35 @@ async fn upsert_xingtu_session(
         extra_headers: body.extra_headers,
     };
 
-    state
+    let outcome = state
         .workflow
-        .upsert_xingtu_session(&body.xingtu_account_id, session)
+        .upsert_xingtu_session(&body.xingtu_account_id, session, source)
         .await?;
-    state.query_cache.invalidate_all_shared().await?;
-
+    match outcome {
+        UploadOutcome::Invalid => {
+            return Err(ApiError::bad_request(
+                "星图返回 11001 用户未登录，未替换现有登录态",
+            ));
+        }
+        UploadOutcome::CheckFailed => {
+            return Err(ApiError::service_unavailable(
+                "暂时无法确认星图登录状态，未替换现有登录态",
+            ));
+        }
+        UploadOutcome::Superseded => {
+            return Err(ApiError::conflict("已有更新的登录态生效，本次未保存"));
+        }
+        UploadOutcome::Malformed => {
+            return Err(ApiError::bad_request("登录态必填字段为空，本次未保存"));
+        }
+        UploadOutcome::UnknownAccount => {
+            return Err(ApiError::bad_request("未知星图账号，本次未保存"));
+        }
+        UploadOutcome::Accepted => {}
+    }
+    if let Err(error) = state.query_cache.invalidate_all_shared().await {
+        tracing::error!(?error, "登录态已生效，刷新查询缓存失败");
+    }
     Ok(Json(OkResponse { ok: true }))
 }
 
@@ -1328,6 +1406,27 @@ mod tests {
     use salvo::http::StatusCode;
     use salvo::test::{ResponseExt, TestClient};
     use serde_json::{Value, json};
+
+    #[test]
+    fn upload_metadata_trusts_only_the_configured_proxy() {
+        let peer = Some("172.18.0.1".parse().unwrap());
+        let direct = upload_source(
+            peer,
+            Some("192.0.2.3"),
+            "",
+            "Windows Chrome/159.0.0.0 secret",
+        );
+        assert_eq!(direct.source_ip, peer);
+        assert_eq!(direct.browser.as_deref(), Some("Chrome/159"));
+        assert_eq!(direct.client_os, Some("Windows"));
+        let proxied = upload_source(peer, Some("192.0.2.3"), "127.0.0.1, 172.18.0.1", "");
+        assert_eq!(proxied.peer_ip, peer);
+        assert_eq!(proxied.source_ip, Some("192.0.2.3".parse().unwrap()));
+        assert_eq!(
+            upload_source(peer, Some("invalid"), "172.18.0.1", "").source_ip,
+            None
+        );
+    }
 
     #[handler]
     async fn optional_json_probe(body: OptionalJsonBody<WorkflowScopeRequest>) -> ApiResult<Value> {

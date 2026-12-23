@@ -1,0 +1,1 @@
+DROP TABLE xingtu_session_upload_history;

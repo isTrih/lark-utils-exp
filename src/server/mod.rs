@@ -28,7 +28,7 @@ use crate::server::state::AppState;
 use crate::workflow::XingtuWorkflowService;
 use crate::workflow_run::WorkflowRunRepository;
 use crate::xingtu::XingtuSession;
-use crate::xingtu::account::{XingtuAccountRepository, XingtuSessionRegistry};
+use crate::xingtu::account::{UploadOutcome, XingtuAccountRepository};
 use crate::xingtu::activity_config::XingtuActivityConfigRepository;
 use crate::xingtu::data_import::XingtuDataImportRepository;
 use anyhow::{Context, bail};
@@ -90,19 +90,18 @@ pub async fn build_app_state() -> anyhow::Result<Arc<AppState>> {
         .reconcile_orphaned_runs_if_idle(std::time::Duration::from_secs(2 * 60))
         .await
         .context("恢复异常中断的工作流台账失败")?;
-    let session_registry = XingtuSessionRegistry::new();
     let workflow = XingtuWorkflowService::new(
         activity_repo,
         data_import_repo,
         account_repo,
         message_history_repo,
         workflow_run_repo,
-        session_registry,
         lark,
         project_lark,
     );
     let restored_sessions = workflow
-        .restore_sessions_from_db()
+        .account_repo
+        .check_and_migrate_sessions()
         .await
         .context("恢复并迁移星图登录态失败")?;
     let env_session_loaded = load_debug_xingtu_session_from_env(&workflow).await?;
@@ -436,11 +435,14 @@ async fn load_debug_xingtu_session_from_env(
         .filter(|value| !value.is_empty());
     session.extra_headers = HashMap::new();
 
-    workflow
-        .upsert_xingtu_session(&account_id, session)
+    let outcome = workflow
+        .upsert_xingtu_session(&account_id, session, Default::default())
         .await
         .context("从 .env 注入星图登录态失败")?;
-
+    if outcome != UploadOutcome::Accepted {
+        tracing::warn!(?outcome, "未采用环境变量中的星图登录态，保留数据库现有记录");
+        return Ok(false);
+    }
     Ok(true)
 }
 

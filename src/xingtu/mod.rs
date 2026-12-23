@@ -142,8 +142,13 @@ impl XingtuClient {
     /// 校验当前登录态是否可用。
     pub async fn check_session(&self) -> anyhow::Result<CheckSessionResult> {
         let session = self.require_session().await?;
+        self.check_candidate(&session).await
+    }
+
+    // 不改动已使用的客户端，候选凭证通过校验后才允许生效。
+    async fn check_candidate(&self, session: &XingtuSession) -> anyhow::Result<CheckSessionResult> {
         let raw = self
-            .get_json(&session, "/gw/api/demander/star_demander_basic_info", true)
+            .get_json(session, "/gw/api/demander/star_demander_basic_info", true)
             .await?;
         let base_resp = parse_base_resp(&raw)
             .ok_or_else(|| anyhow!("星图登录态检测响应缺少有效的 base_resp.status_code"))?;

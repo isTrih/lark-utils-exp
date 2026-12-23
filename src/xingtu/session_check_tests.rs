@@ -1,7 +1,7 @@
 use super::*;
 use crate::server::secret_store::SessionCipher;
 use crate::workflow::verify_and_record_login;
-use crate::xingtu::account::XingtuAccountRepository;
+use crate::xingtu::account::{UploadOutcome, UploadSource, XingtuAccountRepository};
 use futures::FutureExt;
 use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
 use std::{borrow::Cow, panic::AssertUnwindSafe, str::FromStr};
@@ -94,6 +94,19 @@ async fn only_explicit_login_results_determine_validity() {
     }
 }
 
+async fn accept_upload(
+    repo: &XingtuAccountRepository,
+    session: &XingtuSession,
+) -> anyhow::Result<chrono::DateTime<chrono::Utc>> {
+    let client = mock_client("200 OK", r#"{"base_resp":{"status_code":0}}"#).await;
+    assert_eq!(
+        repo.validate_upload(&client, "session-test", session, UploadSource::default())
+            .await?,
+        UploadOutcome::Accepted
+    );
+    Ok(repo.session_for_check("session-test").await?.0)
+}
+
 async fn database_contract(pool: &sqlx::PgPool) -> anyhow::Result<()> {
     let migrations = sqlx::migrate!("./migrations");
     sqlx::migrate::Migrator {
@@ -112,11 +125,15 @@ async fn database_contract(pool: &sqlx::PgPool) -> anyhow::Result<()> {
     sqlx::query("INSERT INTO xingtu_project_account (xingtu_account_id, project_id, session_status) VALUES ('session-test', $1, 'invalid')").bind(project).execute(pool).await?;
     let repository = XingtuAccountRepository::new(pool.clone(), SessionCipher::for_test());
     let session = XingtuSession::new("test-cookie=value", "test-csrf");
-    let revision = repository.upsert_session("session-test", &session).await?;
+    let revision = accept_upload(&repository, &session).await?;
     let state = || async {
         sqlx::query_as::<_, (String, Option<String>, Option<chrono::DateTime<chrono::Utc>>, Option<chrono::DateTime<chrono::Utc>>)>("SELECT session_status::text, last_error, last_valid_at, last_invalid_at FROM xingtu_project_account WHERE xingtu_account_id = 'session-test'").fetch_one(pool).await
     };
-    assert_eq!(state().await?.0, "unknown", "新凭证必须清除旧的失效状态");
+    assert_eq!(
+        state().await?.0,
+        "valid",
+        "只有校验成功才能替换此前的失效状态"
+    );
     let success = mock_client(
         "200 OK",
         r#"{"base_resp":{"status_code":0,"status_message":"Success"}}"#,
@@ -131,6 +148,42 @@ async fn database_contract(pool: &sqlx::PgPool) -> anyhow::Result<()> {
     assert_eq!(valid_state.0, "valid");
     assert!(valid_state.1.is_none());
     assert!(valid_state.2.is_some());
+    let rejected = XingtuSession::new("rejected=value", "rejected-csrf");
+    for (body, expected) in [
+        (
+            r#"{"base_resp":{"status_code":11001}}"#,
+            UploadOutcome::Invalid,
+        ),
+        (
+            r#"{"base_resp":{"status_code":403}}"#,
+            UploadOutcome::CheckFailed,
+        ),
+        ("{}", UploadOutcome::CheckFailed),
+    ] {
+        let source = UploadSource {
+            peer_ip: Some("127.0.0.1".parse()?),
+            source_ip: Some("2001:db8::1".parse()?),
+            client_os: Some("Windows"),
+            browser: Some("Chrome/159".into()),
+        };
+        assert_eq!(
+            repository
+                .validate_upload(
+                    &mock_client("200 OK", body).await,
+                    "session-test",
+                    &rejected,
+                    source
+                )
+                .await?,
+            expected
+        );
+        assert_eq!(state().await?, valid_state);
+        let (stored_rev, stored) = repository.session_for_check("session-test").await?;
+        assert_eq!(stored_rev, revision);
+        assert_eq!(stored.cookie, session.cookie);
+    }
+    let history: Vec<String> = sqlx::query_scalar("SELECT outcome FROM xingtu_session_upload_history WHERE source_ip='2001:db8::1' AND browser='Chrome/159' ORDER BY upload_id").fetch_all(pool).await?;
+    assert_eq!(history, ["invalid", "check_failed", "check_failed"]);
     for (status, body) in [
         ("200 OK", "<html>风控验证</html>"),
         (
@@ -163,15 +216,15 @@ async fn database_contract(pool: &sqlx::PgPool) -> anyhow::Result<()> {
     );
     assert_eq!(state().await?.0, "invalid");
     assert!(state().await?.3.is_some());
-    let new_revision = repository.upsert_session("session-test", &session).await?;
+    let new_revision = accept_upload(&repository, &session).await?;
     assert_ne!(new_revision, revision);
-    assert_eq!(state().await?.0, "unknown");
+    assert_eq!(state().await?.0, "valid");
     assert!(
         !repository
             .update_session_check_status("session-test", Some(false), Some("过时响应"), revision)
             .await?
     );
-    assert_eq!(state().await?.0, "unknown");
+    assert_eq!(state().await?.0, "valid");
     let malformed = mock_client("200 OK", "{}").await;
     assert!(
         verify_and_record_login(&repository, "session-test", new_revision, &malformed)
@@ -180,7 +233,7 @@ async fn database_contract(pool: &sqlx::PgPool) -> anyhow::Result<()> {
     );
     assert_eq!(
         state().await?.0,
-        "unknown",
+        "valid",
         "检测失败不能把新凭证标为 invalid"
     );
     let success = mock_client("200 OK", r#"{"base_resp":{"status_code":"0"}}"#).await;
@@ -212,7 +265,7 @@ async fn database_contract(pool: &sqlx::PgPool) -> anyhow::Result<()> {
         verify_and_record_login(&old_repository, "session-test", new_revision, &old_client).await
     });
     started_rx.await?;
-    let latest = repository.upsert_session("session-test", &session).await?;
+    let latest = accept_upload(&repository, &session).await?;
     let (read_revision, read_session) = repository.session_for_check("session-test").await?;
     assert_eq!(read_revision, latest);
     assert_eq!(read_session.cookie, session.cookie);
@@ -223,6 +276,30 @@ async fn database_contract(pool: &sqlx::PgPool) -> anyhow::Result<()> {
     server.await?;
     assert_eq!(state().await?.0, "valid");
     assert!(state().await?.1.is_none());
+
+    // 两个有效上传乱序返回，早到的请求不能覆盖晚到的版本。
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let mut slow = XingtuClient::new()?;
+    slow.base_url = Arc::from(format!("http://{}", listener.local_addr()?));
+    let first = repository.validate_upload(&slow, "session-test", &session, Default::default());
+    let second = async {
+        let (mut stream, _) = listener.accept().await?;
+        let mut buf = [0u8; 4096];
+        stream.read(&mut buf).await?;
+        let next = XingtuSession::new("new=value", "new-csrf");
+        let rev = accept_upload(&repository, &next).await?;
+        let body = r#"{"base_resp":{"status_code":0}}"#;
+        stream.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",body.len()).as_bytes()).await?;
+        Ok::<_, anyhow::Error>(rev)
+    };
+    let (result, rev) = tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::try_join!(first, second)
+    })
+    .await??;
+    assert_eq!(result, UploadOutcome::Superseded);
+    let (current, stored) = repository.session_for_check("session-test").await?;
+    assert_eq!(current, rev);
+    assert_eq!(stored.cookie, "new=value");
     Ok(())
 }
 
